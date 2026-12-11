@@ -1,8 +1,8 @@
 name: LinkedIn Pages
 
-# A measurement, not a scan: with at most 44 requests, asked slowly, it prints what LinkedIn's
-# result lists look like to the fast alert (how many cards a page holds, how a list ends, and
-# whether the list of the last half hour holds every young posting of the list of the last hour).
+# A measurement, not a scan: with at most 36 requests, asked slowly, it prints what LinkedIn's
+# result lists look like to the fast alert (how many cards a list holds, how old they are, and
+# whether a search that is asked again is answered afresh or from a copy LinkedIn has kept).
 # It reads no candidate and sends nothing. It runs when the measurement itself is changed, or by
 # hand: Actions -> LinkedIn Pages -> Run workflow.
 
