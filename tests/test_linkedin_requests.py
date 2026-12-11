@@ -10,6 +10,7 @@ import io
 import logging
 import os
 import random
+import re
 import socket
 import sys
 import threading
@@ -945,6 +946,104 @@ with FakeTime() as clock:
     check("... also when it runs out in the pause after a full page of the second asking, with nothing refused",
           windows() == ["r1203", "r2403"] and len(found) == 10 and m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["failed"] == 0, f"{windows()} {len(found)} {m.SEARCH_STATS}")
 check("the minute the numbers follow is the one on the clock", abs(m._clock_minute() - int(time.time() // 60)) <= 1 and isinstance(m._clock_minute(), int))
+
+
+# --- 7c. the hourly report's search asks a new question too ----------------------------------------
+# Its question would be "the last 3600 seconds", hour after hour, and LinkedIn answered that one
+# with lists two to three hours old (measured on 11 December 2026). So it asks for a few seconds
+# more, which follow the clock: one more every ten minutes, beginning again after 600.
+def kept_warnings():
+    return [line for line in Recorder.lines if "lists it had kept" in line]
+
+
+HOUR = Board({"Python Developer": [(4470006000 + n, 4 * n + 2, n % 3 == 0) for n in range(13)]})   # 2 to 50 minutes old: two pages, five of them Easy Apply
+for minute, hours, expected in ((0, 1, "r3600"), (9, 1, "r3600"), (10, 1, "r3601"), (70, 1, "r3607"), (79, 1, "r3607"), (80, 1, "r3608"),
+                                (5999, 1, "r4199"), (6000, 1, "r3600"), (6070, 1, "r3607"), (70, 24, "r86407"), (5999, 24, "r86999")):
+    setup(HOUR.answer)
+    Recorder.lines.clear()
+    with FakeTime(minute=minute):
+        found = search(hours=hours)
+    check(f"the hourly search at minute {minute}, for {hours} hour(s): every request asks for {expected}",
+          set(windows()) == {expected} and len(Net.calls) == 5 and len(found) == 13 and sum(j["is_easy_apply"] for j in found) == 5
+          and any(f"f_TPR={expected})" in line for line in Recorder.lines) and not kept_warnings(),
+          f"{windows()} {len(found)} {Recorder.lines[:1]}")
+check("... ten minutes to a second and 600 seconds in all, so the same question comes round after 100 hours",
+      m.HOURLY_WINDOW_STEP_MINUTES == 10 and m.HOURLY_WINDOW_SPREAD_SECONDS == 600)
+setup(HOUR.answer)
+with FakeTime(minute=69) as clock:
+    found = search(delay=200, budget_seconds=3600)
+check("the number is settled once: a search that runs on into the next ten minutes asks every page of both queries with the one it began with",
+      windows() == ["r3606"] * 5 and clock.passed > 600 and len(found) == 13, f"{windows()} {clock.passed:.0f}s")
+setup(HOUR.answer)
+with FakeTime(minute=70):
+    search(known_ids=set(), worth_marking=never)
+check("the watcher's numbers are its own: asked for the whole window, it asks for exactly that", set(windows()) == {"r3600"}, str(windows()))
+
+LATER = {"Python Developer": [(4470006101, -50, False), (4470006102, -20, True), (4470006103, -5, False),
+                              (4470006104, 30, False), (4470006105, 55, True)]}   # the last two are posted during the hour that follows
+for name, spread, numbers, second_expected, warned in (
+        ("the hourly search", 600, (["r3607"], ["r3613"]), {"4470006104": False, "4470006105": True}, []),
+        ("an hourly search that repeats its question", 1, (["r3600"], ["r3600"]), {},
+         ["LinkedIn listed 4 card(s) older than the 60 minutes asked for, out of 4: lists it had kept, not current ones."])):
+    real_spread = m.HOURLY_WINDOW_SPREAD_SECONDS
+    m.HOURLY_WINDOW_SPREAD_SECONDS = spread
+    try:
+        with FakeTime(minute=70) as clock:
+            keeper = Keeper(LATER, clock)
+            setup(keeper.answer)
+            Recorder.lines.clear()
+            first = search()
+            first_numbers, first_warned = sorted(set(windows())), kept_warnings()
+            clock.now += 3600   # the next report, an hour later
+            setup(keeper.answer)
+            Recorder.lines.clear()
+            second = search()
+            second_numbers = sorted(set(windows()))
+    finally:
+        m.HOURLY_WINDOW_SPREAD_SECONDS = real_spread
+    check(f"{name}, two reports an hour apart: the first one finds the hour's three postings",
+          {j["job_id"]: j["is_easy_apply"] for j in first} == {"4470006101": False, "4470006102": True, "4470006103": False} and not first_warned,
+          f"{[j['job_id'] for j in first]} {first_warned}")
+    check(f"{name}: the numbers asked for are {numbers[0][0]}, then {numbers[1][0]}", (first_numbers, second_numbers) == numbers, f"{first_numbers} {second_numbers}")
+    check(f"{name}: the second report " + ("finds the two postings of its own hour" if second_expected else "is handed the lists of an hour ago, and nothing in them is of its hour"),
+          {j["job_id"]: j["is_easy_apply"] for j in second} == second_expected, str([j["job_id"] for j in second]))
+    check(f"{name}: " + ("and the log says what it was handed" if warned else "and the log has nothing to say about kept lists"), kept_warnings() == warned, str(kept_warnings()))
+
+
+def one_list(*posted):
+    """LinkedIn answering the search for everything with one page of cards that show these ages, and the Easy Apply one with none."""
+    cards = "".join(card(4470006200 + n, text) for n, text in enumerate(posted))
+    return lambda proxy, url: FakeResponse(200, cards if "f_AL=true" not in url and url.endswith("start=0") else "")
+
+
+for minute, hours, posted, kept, warned in (
+        (0, 1, ("12 minutes ago", "59 minutes ago", "1 hour ago"), 2, None),            # a card says "1 hour ago" from 60 minutes on
+        (0, 1, ("12 minutes ago", "63 minutes ago"), 1, None),                          # three minutes over: LinkedIn's own slack
+        (0, 1, ("12 minutes ago", "64 minutes ago"), 1, "1 card(s) older than the 60 minutes asked for, out of 2"),
+        (0, 1, ("2 hours ago", "12 minutes ago", "3 hours ago"), 1, "2 card(s) older than the 60 minutes asked for, out of 3"),
+        (5999, 1, ("12 minutes ago", "72 minutes ago"), 1, None),                       # asked for 4199 seconds: just under 70 minutes
+        (5999, 1, ("12 minutes ago", "73 minutes ago"), 1, "1 card(s) older than the 69 minutes asked for, out of 2"),
+        (0, 24, ("12 minutes ago", "23 hours ago", "1 day ago"), 2, None),
+        (0, 24, ("12 minutes ago", "2 days ago"), 1, "1 card(s) older than the 1440 minutes asked for, out of 2")):
+    setup(one_list(*posted))
+    Recorder.lines.clear()
+    with FakeTime(minute=minute):
+        found = search(hours=hours)
+    check(f"an hourly list of {hours} hour(s) showing {', '.join(posted)}: " + ("taken as current" if warned is None else "the log says a kept list was handed out"),
+          len(found) == kept and (kept_warnings() == [] if warned is None else len(kept_warnings()) == 1 and warned in kept_warnings()[0]),
+          f"{len(found)} {kept_warnings()}")
+setup(one_list("12 minutes ago", "2 hours ago"))
+Recorder.lines.clear()
+with FakeTime():
+    search(known_ids=set(), worth_marking=never)
+check("that line is the hourly report's: the watcher deals with a kept list in its own way", kept_warnings() == [], str(kept_warnings()))
+no_age = card(4470006301, "12 minutes ago") + re.sub(r"<time.*?</time>", "", card(4470006302))
+setup(lambda proxy, url: FakeResponse(200, no_age if "f_AL=true" not in url and url.endswith("start=0") else ""))
+Recorder.lines.clear()
+with FakeTime():
+    found = search()
+check("a card that shows no age at all is kept by the hourly search as before, and is no sign of a kept list",
+      [j["job_id"] for j in found] == ["4470006301", "4470006302"] and kept_warnings() == [], f"{[j['job_id'] for j in found]} {kept_warnings()}")
 
 
 # Made-up histories of a watcher: postings arrive anywhere in the lists, LinkedIn refuses now and

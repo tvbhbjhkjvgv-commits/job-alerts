@@ -2319,6 +2319,17 @@ FAST_RESUME_SECONDS = 120.0
 # for that question: it is a copy LinkedIn had kept (see FAST_WINDOW_SPREAD_SECONDS). The search
 # is then asked once more, with a number of seconds further on.
 FAST_COPY_TOLERANCE_MINUTES = 3.0
+# The hourly report's question would be the same every hour: "the last 3600 seconds". LinkedIn
+# answers a question it has been asked before with the list it kept from then. Measured on a
+# runner on 11 December 2026: three answers out of three to that question were lists two to
+# three hours old, of which the report keeps nothing, while the same search asked for the last
+# 3973 seconds returned seven postings of the last hour. So the hourly search asks for the hours
+# wanted plus a few seconds: one more every HOURLY_WINDOW_STEP_MINUTES, beginning again after
+# HOURLY_WINDOW_SPREAD_SECONDS. With 10 minutes and 600 seconds a question comes round again
+# after 100 hours, and a list reaches at most ten minutes further back than wanted (what is
+# older than the hours wanted is dropped card by card, as it always was).
+HOURLY_WINDOW_STEP_MINUTES = 10
+HOURLY_WINDOW_SPREAD_SECONDS = 600
 
 
 def _clock_minute() -> int:
@@ -2564,7 +2575,9 @@ def scrape_linkedin_guest_jobs(
     empty_pages_to_stop: a search ends after this many result pages in a row came back empty.
     budget_seconds: longest the whole search may run (default: SEARCH_BUDGET_SECONDS).
 
-    The hourly report reads every result page of every search, Easy Apply first.
+    The hourly report reads every result page of every search, Easy Apply first. It asks for the
+    hours wanted plus a few seconds that follow the clock (HOURLY_WINDOW_SPREAD_SECONDS), because
+    LinkedIn answers a question it was asked before with the list it kept from then.
 
     The fast alert searches the same place every couple of minutes and hands over known_ids, the
     cards it has already dealt with. LinkedIn's result pages are not in order of age (not even when
@@ -2626,9 +2639,12 @@ def scrape_linkedin_guest_jobs(
     first_term = first_term % len(terms) if terms else 0
     terms = terms[first_term:] + terms[:first_term]
 
-    # Calculate dynamic f_TPR
+    # The time asked for. The hourly report adds a few seconds that follow the clock, so that its
+    # question is not the one of an hour ago (see HOURLY_WINDOW_SPREAD_SECONDS); the number is
+    # settled here, once, and every page of this search is asked with it.
     tpr_seconds = max(3600, int(float(hours) * 3600))
-    f_tpr = f"r{tpr_seconds}"
+    asked_seconds = tpr_seconds if watching else tpr_seconds + (_clock_minute() // HOURLY_WINDOW_STEP_MINUTES) % HOURLY_WINDOW_SPREAD_SECONDS
+    f_tpr = f"r{asked_seconds}"
     # The fast alert asks for the last recent_minutes only - never for more than the whole window -
     # and, within `room`, for a number of seconds that follows the clock (see the docstring).
     recent_seconds = int(round(max(0.0, float(recent_minutes)) * 60))
@@ -2720,6 +2736,8 @@ def scrape_linkedin_guest_jobs(
             LOG.debug("Error parsing card: %s", card_err)
             return None
 
+    listed = {"cards": 0, "old": 0}  # the cards the hourly search was shown, and those too old for the time it asked for
+
     def every_page(term: str, loc: str) -> None:
         """The hourly report's search: Easy Apply, then everything else, every page of both."""
         for mode in apply_modes:
@@ -2730,7 +2748,9 @@ def scrape_linkedin_guest_jobs(
                     parsed = read(card, loc, mode["is_easy"])
                     if parsed is None:
                         continue
-                    job_id, _, rec = parsed
+                    job_id, age, rec = parsed
+                    listed["cards"] += 1
+                    listed["old"] += age is not None and age * 60 > asked_seconds / 60 + FAST_COPY_TOLERANCE_MINUTES
                     if job_id in seen_ids:
                         continue
                     seen_ids.add(job_id)
@@ -2918,6 +2938,11 @@ def scrape_linkedin_guest_jobs(
         note = f"Search of {', '.join(locs)} stopped at its time limit; some listings may be missing this hour."
         LOG.warning(note)
         RUN_NOTES.append(note)
+    if listed["old"]:
+        # Cards older than the time asked for: LinkedIn answered with a list it had kept. (A card
+        # says "1 hour ago" until it is two hours old, so a copy shows here once it is an hour old.)
+        LOG.warning("LinkedIn listed %d card(s) older than the %d minutes asked for, out of %d: lists it had kept, not current ones.",
+                    listed["old"], asked_seconds // 60, listed["cards"])
     LOG.info("Guest scraper harvested %d initial LinkedIn job cards.", len(collected))
     return collected
 
