@@ -957,6 +957,11 @@ def kept_warnings():
     return [line for line in Recorder.lines if "lists it had kept" in line]
 
 
+def shown():
+    """What the log says the hourly search was shown: every such line of the last search."""
+    return [line for line in Recorder.lines if "for the hourly search" in line]
+
+
 HOUR = Board({"Python Developer": [(4470006000 + n, 4 * n + 2, n % 3 == 0) for n in range(13)]})   # 2 to 50 minutes old: two pages, five of them Easy Apply
 for minute, hours, expected in ((0, 1, "r3601"), (9, 1, "r3601"), (10, 1, "r3602"), (70, 1, "r3608"), (79, 1, "r3608"), (80, 1, "r3609"),
                                 (5999, 1, "r4200"), (6000, 1, "r3601"), (6070, 1, "r3608"), (70, 24, "r86408"), (5999, 24, "r87000")):
@@ -968,6 +973,8 @@ for minute, hours, expected in ((0, 1, "r3601"), (9, 1, "r3601"), (10, 1, "r3602
           set(windows()) == {expected} and len(Net.calls) == 5 and len(found) == 13 and sum(j["is_easy_apply"] for j in found) == 5
           and any(f"f_TPR={expected})" in line for line in Recorder.lines) and not kept_warnings(),
           f"{windows()} {len(found)} {Recorder.lines[:1]}")
+    check("... and the log says what it was shown: the cards of both queries, and how old the youngest and the oldest are",
+          shown() == ["LinkedIn listed 18 card(s) for the hourly search, 2 to 50 minutes old."], str(shown()))
 check("... ten minutes to a second and 600 seconds in all, so the same question comes round after 100 hours",
       m.HOURLY_WINDOW_STEP_MINUTES == 10 and m.HOURLY_WINDOW_SPREAD_SECONDS == 600)
 setup(HOUR.answer)
@@ -982,10 +989,12 @@ check("the watcher's numbers are its own: asked for the whole window, it asks fo
 
 LATER = {"Python Developer": [(4470006101, -50, False), (4470006102, -20, True), (4470006103, -5, False),
                               (4470006104, 30, False), (4470006105, 55, True)]}   # the last two are posted during the hour that follows
-for name, spread, numbers, second_expected, warned in (
-        ("the hourly search", 600, (["r3608"], ["r3614"]), {"4470006104": False, "4470006105": True}, []),
+for name, spread, numbers, second_expected, warned, second_shown in (
+        ("the hourly search", 600, (["r3608"], ["r3614"]), {"4470006104": False, "4470006105": True}, [],
+         "LinkedIn listed 3 card(s) for the hourly search, 5 to 30 minutes old."),
         ("an hourly search that repeats its question", 1, (["r3601"], ["r3601"]), {},
-         ["LinkedIn listed 4 card(s) older than the 60 minutes asked for, out of 4: lists it had kept, not current ones."])):
+         ["LinkedIn listed 4 card(s) older than the 60 minutes asked for, out of 4: lists it had kept, not current ones."],
+         "LinkedIn listed 4 card(s) for the hourly search, 65 to 110 minutes old.")):
     real_spread = m.HOURLY_WINDOW_SPREAD_SECONDS
     m.HOURLY_WINDOW_SPREAD_SECONDS = spread
     try:
@@ -1009,6 +1018,8 @@ for name, spread, numbers, second_expected, warned in (
     check(f"{name}: the second report " + ("finds the two postings of its own hour" if second_expected else "is handed the lists of an hour ago, and nothing in them is of its hour"),
           {j["job_id"]: j["is_easy_apply"] for j in second} == second_expected, str([j["job_id"] for j in second]))
     check(f"{name}: " + ("and the log says what it was handed" if warned else "and the log has nothing to say about kept lists"), kept_warnings() == warned, str(kept_warnings()))
+    check(f"{name}: the log shows the ages of what the second report was shown - " + ("nothing younger than the copy" if warned else "down to the newest posting"),
+          shown() == [second_shown], str(shown()))
 
 
 def one_list(*posted):
@@ -1038,13 +1049,22 @@ Recorder.lines.clear()
 with FakeTime():
     search(known_ids=set(), worth_marking=never)
 check("that line is the hourly report's: the watcher deals with a kept list in its own way", kept_warnings() == [], str(kept_warnings()))
-no_age = card(4470006301, "12 minutes ago") + re.sub(r"<time.*?</time>", "", card(4470006302))
+check("... and so is the line that says what was shown: the watcher has its own for every scan",
+      shown() == [] and any("How each search went" in line for line in Recorder.lines), str(Recorder.lines[-3:]))
+setup(lambda proxy, url: FakeResponse(200, ""))
+Recorder.lines.clear()
+with FakeTime():
+    found = search()
+check("an hourly search that is shown nothing says so, and no ages", found == [] and shown() == ["LinkedIn listed 0 card(s) for the hourly search."], str(shown()))
+no_age =card(4470006301, "12 minutes ago") + re.sub(r"<time.*?</time>", "", card(4470006302))
 setup(lambda proxy, url: FakeResponse(200, no_age if "f_AL=true" not in url and url.endswith("start=0") else ""))
 Recorder.lines.clear()
 with FakeTime():
     found = search()
 check("a card that shows no age at all is kept by the hourly search as before, and is no sign of a kept list",
       [j["job_id"] for j in found] == ["4470006301", "4470006302"] and kept_warnings() == [], f"{[j['job_id'] for j in found]} {kept_warnings()}")
+check("... it is counted among the cards shown, and the ages named are those of the cards that state one",
+      shown() == ["LinkedIn listed 2 card(s) for the hourly search, 12 to 12 minutes old."], str(shown()))
 
 
 # Made-up histories of a watcher: postings arrive anywhere in the lists, LinkedIn refuses now and

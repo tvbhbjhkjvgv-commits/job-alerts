@@ -2739,6 +2739,7 @@ def scrape_linkedin_guest_jobs(
             return None
 
     listed = {"cards": 0, "old": 0}  # the cards the hourly search was shown, and those too old for the time it asked for
+    shown: List[float] = []          # the age in minutes of each of those cards, where the card states one
 
     def every_page(term: str, loc: str) -> None:
         """The hourly report's search: Easy Apply, then everything else, every page of both."""
@@ -2752,6 +2753,8 @@ def scrape_linkedin_guest_jobs(
                         continue
                     job_id, age, rec = parsed
                     listed["cards"] += 1
+                    if age is not None:
+                        shown.append(age * 60)
                     listed["old"] += age is not None and age * 60 > asked_seconds / 60 + FAST_COPY_TOLERANCE_MINUTES
                     if job_id in seen_ids:
                         continue
@@ -2945,6 +2948,11 @@ def scrape_linkedin_guest_jobs(
         # says "1 hour ago" until it is two hours old, so a copy shows here once it is an hour old.)
         LOG.warning("LinkedIn listed %d card(s) older than the %d minutes asked for, out of %d: lists it had kept, not current ones.",
                     listed["old"], asked_seconds // 60, listed["cards"])
+    if not watching:
+        # What LinkedIn showed, so that the log tells a quiet hour from lists that are not current:
+        # a current list reaches down to the youngest postings, a kept one stops at its own age.
+        LOG.info("LinkedIn listed %d card(s) for the hourly search%s.", listed["cards"],
+                 f", {min(shown):.0f} to {max(shown):.0f} minutes old" if shown else "")
     LOG.info("Guest scraper harvested %d initial LinkedIn job cards.", len(collected))
     return collected
 
