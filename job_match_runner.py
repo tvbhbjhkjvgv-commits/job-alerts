@@ -107,7 +107,8 @@ class LinkedInBackoff:
         self.max_retry_after = max_delay if max_retry_after is None else max_retry_after
         self.failures = 0
 
-    def wait_seconds(self, attempt: int, retry_after: str | None = None) -> float:
+    def stated_wait(self, retry_after: str | None) -> float | None:
+        """The wait LinkedIn itself names (Retry-After), when it names one that is obeyed; else None."""
         if retry_after:
             try:
                 val = float(retry_after)
@@ -115,6 +116,12 @@ class LinkedInBackoff:
                     return val + random.uniform(0.5, 1.5)
             except ValueError:
                 pass
+        return None
+
+    def wait_seconds(self, attempt: int, retry_after: str | None = None) -> float:
+        stated = self.stated_wait(retry_after)
+        if stated is not None:
+            return stated
         w = min(self.max_delay, self.base_delay * (2 ** max(0, min(int(attempt), 16))))
         return w + random.uniform(1.0, 3.0)
 
@@ -280,6 +287,9 @@ class ProxyChain:
     # the chains of this process together: proxy -> [failures in a row, rests until]. A refusal is
     # LinkedIn's answer to one kind of request, and stays with the chain it happened in.
     _unreachable: Dict[str, List[float]] = {}
+    # The fast alert asks a link that was refused more slowly for a while (see slowed): after each
+    # answer the pause between two requests is this share of what it was, and under a second it ends.
+    PACE_EASING = 0.8
 
     def __init__(self, proxies: Sequence[str] = (), names: Sequence[str] = (), direct: bool = True) -> None:
         own = direct or not proxies
@@ -287,6 +297,7 @@ class ProxyChain:
         self.names: List[str] = [*(names or [f"proxy {n}" for n in range(1, len(proxies) + 1)])] + ([self.DIRECT] if own else [])
         self._rested_at = [0.0] * len(self.links)
         self._refused = [0] * len(self.links)
+        self._pace = [0.0] * len(self.links)  # seconds between two requests through a link that was refused of late
         self._sessions: Dict[int, Any] = {}
         self.refusals = 0  # refusals in a row, over every link, since the last request that was answered
 
@@ -338,11 +349,26 @@ class ProxyChain:
         rest = max(rest, self.UNREACHABLE_SECONDS if down[0] >= 2 else self.FIRST_FAILURE_SECONDS)
         down[1] = max(down[1], now + rest)
 
-    def worked(self, index: int) -> None:
+    def slowed(self, index: int, least: float, most: float) -> float:
+        """This link was refused: from now on it is asked half as often as before. Returns the new pace.
+
+        LinkedIn allows an address so many requests in a while. One that went straight back to full
+        speed after every answer would be refused again at once, over and over; a pace that is
+        doubled by a refusal and eased a little by every answer settles near what is allowed.
+        """
+        self._pace[index] = min(most, max(least, self._pace[index] * 2.0))
+        return self._pace[index]
+
+    def worked(self, index: int, paced: bool = False) -> None:
+        """A request through this link was answered. paced: keep the link's pace, eased a little."""
         self.refusals = 0
         self._refused[index] = 0
         if self.links[index] is not None:
             self._unreachable.pop(self.links[index], None)
+        pace = self._pace[index] * self.PACE_EASING if paced else 0.0
+        self._pace[index] = pace if pace >= 1.0 else 0.0
+        if self._pace[index]:
+            self._rested_at[index] = max(self._rested_at[index], time.monotonic() + self._pace[index])
 
     def new_sessions(self) -> None:
         """Start the next stretch of requests without the cookies of the last one."""
@@ -2327,8 +2353,9 @@ def _get_search_page(chain: ProxyChain, url: str, backoff: LinkedInBackoff, dead
     A refused link rests and the next link is asked at once; only when every link is resting does
     this wait. Raises _SearchCutShort when the time is up, or would be before a link is rested.
     Counts the page in SEARCH_STATS: "pages" once it was asked for, "failed" when it was not answered.
-    by_streak: the wait after a refusal follows how often in a row that link has been refused, over
-    all the pages asked for, and not the number of the try at this one page.
+    by_streak: the fast alert's way. The wait after a refusal follows how the link has fared over
+    all the pages asked for, not the number of the try at this one page, and a link that was
+    refused is asked more slowly for a while after it is answered again.
     """
     allowed = backoff.max_retries + len(chain) - 1
     tries = 0
@@ -2350,7 +2377,7 @@ def _get_search_page(chain: ProxyChain, url: str, backoff: LinkedInBackoff, dead
             LOG.warning("Network error querying LinkedIn from %s: %s", chain.name(index), type(err).__name__)
             continue
         if r.status_code == 200:
-            chain.worked(index)
+            chain.worked(index, paced=by_streak)
             return r
         if r.status_code == 407:
             # The proxy itself turned the request away (its user name or password): no use asking it again soon.
@@ -2358,11 +2385,18 @@ def _get_search_page(chain: ProxyChain, url: str, backoff: LinkedInBackoff, dead
             LOG.warning("The request was turned away by %s itself (HTTP 407).", chain.name(index))
             continue
         if r.status_code in (429, 403, 999):
-            # With one address the wait grows with each try at this page, as it always did. With
-            # several, or when asked to (by_streak, the fast alert), a link that keeps being refused
-            # rests longer each time, whichever page is being asked for, until it is answered again.
-            step = chain.streak(index) if by_streak or len(chain) > 1 else tries - 1
-            rest = backoff.wait_seconds(step, r.headers.get("Retry-After"))
+            if by_streak:
+                # The fast alert: the link is asked half as often after every refusal, whichever
+                # page is being asked for, and that pace eases only little by little once it is
+                # answered again (ProxyChain.slowed). A wait that LinkedIn names itself is obeyed.
+                pace = chain.slowed(index, backoff.base_delay, backoff.max_delay)
+                stated = backoff.stated_wait(r.headers.get("Retry-After"))
+                rest = pace + random.uniform(1.0, 3.0) if stated is None else stated
+            else:
+                # With one address the wait grows with each try at this page, as it always did.
+                # With several, a link that keeps being refused rests longer each time.
+                step = chain.streak(index) if len(chain) > 1 else tries - 1
+                rest = backoff.wait_seconds(step, r.headers.get("Retry-After"))
             chain.refused(index, rest)
             if chain.refusals >= allowed:
                 LOG.error("Backoff exhausted on LinkedIn guest API. Skipping %s.", what)
@@ -2474,7 +2508,10 @@ def _search_trace_text(entry: Dict[str, Any]) -> str:
         how = f"read on: {entry['why']}" if entry["why"] else "ended at its newest page"
     elif entry["why"]:
         how = f"{how} ({entry['why']})"
-    return f"{entry['term']}: {asked} page(s){f' + {easy} for Easy Apply' if easy else ''}, {how}"
+    cards = " ".join(entry["main"].get("cards", []))                 # how many cards each page held
+    easy_cards = " ".join(entry["easy"].get("cards", []))
+    easy_text = f" + {easy} for Easy Apply [{easy_cards}]" if easy else ""
+    return f"{entry['term']}: {asked} page(s) [{cards}]{easy_text}, {how}"
 
 
 def scrape_linkedin_guest_jobs(
@@ -2530,10 +2567,12 @@ def scrape_linkedin_guest_jobs(
         the time runs out before that, it goes out without the mark), then the others that can
         end early, the full readings last. When the time runs out, the next search begins where
         this one stopped (SEARCH_STATS["next_term"]), so each gets its turn.
-      - the wait after a refusal starts short (the whole search has a minute) and grows while the
-        same address goes on being refused, whichever page is asked for; a Retry-After of up to a
-        minute is obeyed. Every page has its own tries: the time limit, not a count of refusals,
-        ends a search that is refused.
+      - the wait after a refusal starts short (the whole search has a minute) and doubles while
+        the same address goes on being refused, whichever page is asked for; a Retry-After of up
+        to a minute is obeyed. Once the address is answered again it is asked at that slower pace,
+        eased a little with every answer, and not at full speed at once: LinkedIn allows an
+        address so many requests in a while, and one that hurries is refused again. Every page
+        has its own tries: the time limit, not a count of refusals, ends a search that is refused.
     """
     if requests is None or BeautifulSoup is None:
         LOG.error("requests or beautifulsoup4 not installed. Cannot run live LinkedIn scraper.")
@@ -2547,8 +2586,11 @@ def scrape_linkedin_guest_jobs(
     locs = list(locations_list) if locations_list else list(SEARCH_LOCATIONS)
     watching = known_ids is not None
     # The fast alert: short waits, growing while a link goes on being refused, and a Retry-After of
-    # up to a minute obeyed as LinkedIn states it (the link then rests into the next pass).
-    backoff = LinkedInBackoff(max_delay=24.0, max_retry_after=60.0) if watching else LinkedInBackoff()
+    # up to a minute obeyed as LinkedIn states it (the link then rests into the next pass). However
+    # often it is refused, a link is not asked so slowly that the newest pages of all the searches
+    # could no longer be read in FAST_ROUND_SECONDS: with five searches, every 16 seconds at least.
+    slowest = min(24.0, max(8.0, FAST_ROUND_SECONDS / max(1, len(terms) * len(locs))))
+    backoff = LinkedInBackoff(max_delay=slowest, max_retry_after=60.0) if watching else LinkedInBackoff()
     look_back = max(0.0, float(look_back_hours))
     first_term = first_term % len(terms) if terms else 0
     terms = terms[first_term:] + terms[:first_term]
@@ -2600,6 +2642,7 @@ def scrape_linkedin_guest_jobs(
             if resp is None:
                 ending["refused"] = True
             cards = BeautifulSoup(resp.text, "html.parser").find_all("li") if resp is not None and resp.text.strip() else []
+            ending.setdefault("cards", []).append("refused" if resp is None else str(len(cards)))
             if not cards:
                 consecutive_empty += 1
                 ending["reached_end"] = consecutive_empty >= empty_pages_to_stop
@@ -4104,6 +4147,9 @@ FAST_FULL_SEARCH_EVERY = 5
 FAST_LOOK_BACK_MINUTES = 15.0
 # The shortest time from the start of one pass to the start of the next, however the pass ended.
 FAST_HURRY_GAP_SECONDS = 30.0
+# An address that LinkedIn refuses is asked more and more slowly, but never so slowly that one
+# round of newest pages, one per search, would take longer than this.
+FAST_ROUND_SECONDS = 80.0
 WORK_MODE_UNKNOWN = "work mode not stated"
 
 # LinkedIn's public job page has no work-mode field and its public search ignores the work-mode

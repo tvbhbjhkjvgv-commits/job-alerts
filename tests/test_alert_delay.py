@@ -58,6 +58,22 @@ class World:
     refuse_proxy = 0.0    # ... and from a proxy
     shut_out_until = -1.0  # until then the runner's own address is refused outright
     dead_proxy = False    # the first proxy of the list cannot be reached
+    allowance = None      # (requests at a stretch, requests a minute) LinkedIn allows one address, or None: no such limit
+    left = {}             # (address, kind of request) -> [requests it may still make, as of when]
+    runner = 0            # every workflow run is a new runner, with an address of its own
+    searches = 0          # result pages asked for (the other requests are for descriptions)
+
+
+def within_allowance(proxy, url):
+    """LinkedIn counts the requests of an address, searches and postings apart, and refuses what is over."""
+    if World.allowance is None:
+        return True
+    at_a_stretch, a_minute = World.allowance
+    key = (proxy or f"runner {World.runner}", "posting" if "/jobPosting/" in url else "search")
+    left, since = World.left.get(key, (float(at_a_stretch), World.now))
+    left = min(float(at_a_stretch), left + (World.now - since) * a_minute / 60.0)
+    World.left[key] = (left - 1.0 if left >= 1.0 else left, World.now)
+    return left >= 1.0
 
 
 def card(post):
@@ -75,10 +91,11 @@ def card(post):
 def answer(url, proxy):
     """(status, text) of one request at the present moment. Raises OSError for the proxy that is down."""
     World.requests += 1
+    World.searches += "/jobPosting/" not in url
     if proxy and World.dead_proxy and DEAD in proxy:
         raise OSError("the proxy cannot be reached")
     share = World.refuse_proxy if proxy else World.refuse_direct
-    if (not proxy and World.now < World.shut_out_until) or World.rng.random() < share:
+    if (not proxy and World.now < World.shut_out_until) or World.rng.random() < share or not within_allowance(proxy, url):
         World.refused += 1
         return 429, ""
     if "/jobPosting/" in url:
@@ -203,12 +220,14 @@ PROXY_ENV = ("LINKEDIN_PROXIES", "LINKEDIN_PROXY", "HTTPS_PROXY", "HTTP_PROXY", 
              "all_proxy", "PROXY_SLOT", "PROXY_RESERVED", "LINKEDIN_DIRECT_FALLBACK")
 
 
-def watch(label, refuse_direct=0.0, refuse_proxy=0.0, proxies=0, runs=2, per_hour=40, shut_out=0.0, dead_proxy=False, busy=False, late=()):
+def watch(label, refuse_direct=0.0, refuse_proxy=0.0, proxies=0, runs=2, per_hour=40, shut_out=0.0, dead_proxy=False, busy=False, late=(),
+          allowance=None):
     """Play `runs` workflow runs of 25 minutes. Returns the waits (seconds) of the openings shown while watched.
 
     late: openings that LinkedIn shows late, as (shown at second, minutes old by then); their waits come back in a second list.
     """
     World.now, World.posts, World.alerted, World.requests, World.refused = 0.0, [], {}, 0, 0
+    World.allowance, World.left, World.runner, World.searches = allowance, {}, 0, 0
     World.rng = random.Random(SEED)
     random.seed(SEED)  # the script's own jitter: a case gives the same figures whichever cases ran before it
     World.refuse_direct, World.refuse_proxy, World.shut_out_until, World.dead_proxy = refuse_direct, refuse_proxy, -1.0, dead_proxy
@@ -243,6 +262,7 @@ def watch(label, refuse_direct=0.0, refuse_proxy=0.0, proxies=0, runs=2, per_hou
 
     for _ in range(runs):
         m._CHAINS.clear()                    # a new run is a new runner: only the state file is carried over
+        World.runner += 1
         m.ProxyChain._unreachable.clear()
         if shut_out:
             World.shut_out_until = World.now + shut_out
@@ -263,8 +283,9 @@ def watch(label, refuse_direct=0.0, refuse_proxy=0.0, proxies=0, runs=2, per_hou
     in_time = sum(1 for w in waits if w <= 300)
     print(f"  {label:<58} openings {len(new):3d}  never alerted {never}  median {at_share(0.5):4.1f}  nine in ten {at_share(0.9):4.1f}  "
           f"slowest {waits[-1] / 60 if waits else float('nan'):4.1f} min  within 5 min: {in_time}/{len(new)}  "
-          f"requests {World.requests} ({World.refused} refused)")
-    return {"waits": waits, "never": never, "in_time": in_time, "count": len(new), "late": late_waits}
+          f"requests {World.requests} ({World.refused} refused), {World.searches / (end / 60):.1f} result pages a minute")
+    return {"waits": waits, "never": never, "in_time": in_time, "count": len(new), "late": late_waits,
+            "pages_a_minute": World.searches / (end / 60), "refused": World.refused, "requests": World.requests}
 
 
 print("Each case: two workflow runs of 25 minutes, about 40 new openings an hour over five keywords.")
@@ -295,6 +316,18 @@ check("an opening shown late, 40 minutes old and on the fifth page: found by the
 check("... and the busy keyword's other openings are alerted within 5 minutes all the same", busy["never"] == 0 and busy["waits"][-1] <= 300,
       f"slowest {busy['waits'][-1] / 60:.1f} min")
 
+# What the first live runs met: an address that LinkedIn allows only so many requests in a while,
+# and refuses when it asks for more. The watcher must find the pace that is allowed, not hammer.
+limited = watch("no proxies; the address is allowed 3 requests a minute", allowance=(15, 3))
+check("an address allowed 3 requests a minute (15 at a stretch): every opening is alerted within 5 minutes all the same",
+      limited["never"] == 0 and limited["waits"] and limited["waits"][-1] <= 300, f"slowest {limited['waits'][-1] / 60:.1f} min" if limited["waits"] else "none")
+check("... and the watcher settles near what is allowed: fewer than half of its requests are refused",
+      limited["refused"] < 0.45 * limited["requests"], f"{limited['refused']} of {limited['requests']}")
+quiet = watch("the same in a quiet city (15 openings an hour)", allowance=(15, 3), per_hour=15)
+check("... in a quiet city fewer than a quarter are refused, and it asks for fewer than five result pages a minute",
+      quiet["never"] == 0 and quiet["refused"] < 0.25 * quiet["requests"] and quiet["pages_a_minute"] < 5,
+      f"{quiet['refused']} of {quiet['requests']}, {quiet['pages_a_minute']:.1f} a minute")
+
 if EVERYTHING:
     print("\nHarder weather (not checked):")
     watch("no proxies, 30% of requests refused", refuse_direct=0.3, runs=4)
@@ -302,6 +335,11 @@ if EVERYTHING:
     watch("no proxies, 70% refused", refuse_direct=0.7, runs=4)
     watch("no proxies, shut out for the first 6 minutes of every run", refuse_direct=0.2, shut_out=360.0, runs=4)
     watch("3 proxies that are refused 60% of the time themselves", refuse_direct=0.7, refuse_proxy=0.6, proxies=3, runs=4)
+    print("An address that is allowed only so many requests (15 at a stretch, then so many a minute):")
+    for a_minute in (6, 4, 3, 2):
+        watch(f"no proxies, {a_minute} requests a minute allowed", allowance=(15, a_minute), runs=4)
+    watch("quiet city (15 openings an hour), 3 a minute allowed", allowance=(15, 3), per_hour=15, runs=4)
+    watch("3 proxies, each allowed 3 a minute; own address 2", allowance=(15, 3), proxies=3, runs=4)
 
 print()
 print("ALL PASS" if not failures else f"{len(failures)} FAILED: {failures}")

@@ -783,9 +783,36 @@ many.refuse = every_other
 setup(many.answer)
 with FakeTime() as clock:
     watch(set(), {}, budget_seconds=600)
-waits = [seconds for seconds in clock.slept if seconds >= 1]
-check("refused every other time: every wait is the shortest one, because each answer clears the address's record",
-      len(waits) >= 9 and set(waits) == {4.0}, str(waits))
+waits = [round(seconds, 2) for seconds in clock.slept if seconds >= 1]
+check("refused every other time: after each refusal the address is asked half as often, and an answer eases that only a little",
+      waits[:8] == [4.0, 2.0, 5.8, 3.44, 8.68, 5.74, 13.29, 9.43] and max(waits) == 25.0, str(waits[:12]))
+
+# ... and once LinkedIn answers again, the address is back at full speed after a few requests.
+many = three_keywords()
+turn = {"n": 0}
+
+
+def only_the_first(proxy, url):
+    turn["n"] += 1
+    return turn["n"] == 1
+
+
+many.refuse = only_the_first
+setup(many.answer)
+with FakeTime() as clock:
+    watch(set(), {}, budget_seconds=600)
+waits = [round(seconds, 2) for seconds in clock.slept if seconds >= 1]
+check("refused once: the next few requests keep a pause that shrinks, and then there is none",
+      waits == [4.0, 2.0, 1.52, 1.14] and len(Net.calls) > 8, f"{waits} {len(Net.calls)}")
+
+# Many searches: an address is never asked so slowly that their newest pages could not be read in a round.
+wide = Board({name: [(4470008000 + 100 * k + n, 2 * n + 2, False) for n in range(3)] for k, name in enumerate("ABCDEFGH")})
+wide.refuse = lambda proxy, url: True
+setup(wide.answer)
+with FakeTime() as clock:
+    search(known_ids=set(), caught_up={}, keywords_list=list("ABCDEFGH"), budget_seconds=60)
+check("eight searches, all refused: the waits stop growing at ten seconds (80 seconds for a round of eight), and the limit is kept",
+      clock.slept == [4.0, 7.0, 11.0, 11.0, 11.0, 11.0] and clock.passed <= 60 and m.FAST_ROUND_SECONDS == 80, f"{clock.slept} {clock.passed:.0f}s")
 
 # Several addresses, and LinkedIn refuses them all. Each is asked again only when its rest is over,
 # and it is the clock that ends the scan, not a count of refusals: the next scan then follows at once.
