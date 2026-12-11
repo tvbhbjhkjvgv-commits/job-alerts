@@ -715,6 +715,25 @@ with FakeTime() as clock:
     check("... which the log shows", any("Python Developer: 2 page(s) [10 5] from result 11 on" in line for line in Recorder.lines),
           str([line for line in Recorder.lines if "How each" in line]))
 
+# The time can also run out in the pause between two pages, with no request refused.
+board.refuse = lambda proxy, url: False
+note = {}
+setup(board.answer)
+Recorder.lines.clear()
+with FakeTime() as clock:
+    found = fast(set(), worth_marking=never, in_progress=note, delay=2, budget_seconds=1)
+    check("out of time in the pause after a full page: the list does not count as read, and the note says where it stands",
+          plan() == [(False, 0)] and len(found) == 10 and {key: note.get(key) for key in ("search", "window", "start")} == {"search": SEARCH, "window": "r1800", "start": 10}
+          and m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["next_term"] == 0 and m.SEARCH_STATS["failed"] == 0, f"{plan()} {note} {m.SEARCH_STATS}")
+    check("... which the log shows as cut short", any("Python Developer: 1 page(s) [10]" in line and "cut short" in line for line in Recorder.lines),
+          str([line for line in Recorder.lines if "How each" in line]))
+    known = set(m.SEARCH_SEEN)
+    Net.calls = []
+    found = fast(known, worth_marking=never, in_progress=note)
+    check("... and the next scan reads the rest of it: two requests, and nothing is left over",
+          plan() == [(False, 10), (False, 20)] and len([j for j in found if j["job_id"] not in known]) == 15 and note == {} and m.SEARCH_STATS["cut"] == 0,
+          f"{plan()} {note} {m.SEARCH_STATS}")
+
 for name, spoil in (("a note older than two minutes", lambda note, clock: setattr(clock, "now", clock.now + m.FAST_RESUME_SECONDS + 1)),
                     ("a note about another search", lambda note, clock: note.update(search="Django|Hyderabad")),
                     ("a note about another number of minutes", lambda note, clock: note.update(window="r3600"))):
