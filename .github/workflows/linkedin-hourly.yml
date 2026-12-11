@@ -6,6 +6,10 @@ name: LinkedIn Hourly
 #   search     : one worker per candidate and place searches LinkedIn and reads the job descriptions.
 #   report     : one job per candidate filters, scores and mails that candidate's new matches.
 #
+# Proxies are optional. With the secret LINKEDIN_PROXIES (one proxy per line) every search job starts
+# at a proxy of its own among those the fast alert does not hold, and moves down the list when
+# LinkedIn refuses one; without it the job asks from its runner's own address, as before.
+#
 # Only candidate ids appear in job names and logs; names and addresses stay in the private files.
 # hourly-timer.yml starts this once an hour. To start it by hand: Actions -> LinkedIn Hourly -> Run workflow.
 
@@ -41,6 +45,7 @@ jobs:
       searches: ${{ steps.list.outputs.linkedin_searches }}
       reports: ${{ steps.list.outputs.linkedin }}
       count: ${{ steps.list.outputs.linkedin_count }}
+      reserved: ${{ steps.list.outputs.proxy_reserved }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -93,6 +98,9 @@ jobs:
       - name: Search LinkedIn and read job descriptions
         env:
           LINKEDIN_PROXY: ${{ secrets.LINKEDIN_PROXY }}
+          LINKEDIN_PROXIES: ${{ secrets.LINKEDIN_PROXIES }}
+          PROXY_SLOT: ${{ matrix.slot }}
+          PROXY_RESERVED: ${{ needs.candidates.outputs.reserved }}
           SEARCH_BUDGET_SECONDS: '540'
           CANDIDATE_PROFILE: candidates-data/candidates/${{ matrix.id }}.json
           SEARCH_PLACE: ${{ matrix.place }}
@@ -162,6 +170,9 @@ jobs:
       - name: Filter, score and mail
         env:
           LINKEDIN_PROXY: ${{ secrets.LINKEDIN_PROXY }}
+          LINKEDIN_PROXIES: ${{ secrets.LINKEDIN_PROXIES }}
+          PROXY_SLOT: ${{ matrix.slot }}
+          PROXY_RESERVED: ${{ needs.candidates.outputs.reserved }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           CANDIDATE_PROFILE: candidates-data/candidates/${{ matrix.id }}.json

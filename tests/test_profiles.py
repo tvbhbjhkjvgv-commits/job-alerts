@@ -168,13 +168,23 @@ with tempfile.TemporaryDirectory() as folder:
               ("py001", "Hyderabad", "hyderabad"), ("py001", "Bengaluru", "bengaluru"), ("py001", "Chennai", "chennai"), ("py001", "Remote", "remote")],
           str(found["linkedin_searches"]))
     check("candidate list: the fast alert only where it is on", [e["id"] for e in found["fast"]] == ["java01"], str(found["fast"]))
+    check("candidate list: every LinkedIn job has a number of its own, the report takes its first search's",
+          [e["slot"] for e in found["linkedin_searches"]] == [0, 1, 2, 3, 4, 5] and [(e["id"], e["slot"]) for e in found["linkedin"]] == [("java01", 0), ("py001", 2)]
+          and [e["slot"] for e in found["fast"]] == [0] and all("slot" not in e for e in found["sites"] + found["welcome"]), str(found["linkedin"]))
     only = matrix.matrices(matrix.read_candidates(Path(folder), only=["py001"]))
     check("candidate list: 'only' narrows it", [e["id"] for e in only["linkedin"]] == ["py001"])
     printed = subprocess.run([sys.executable, str(ROOT / "tools" / "matrix.py"), folder], capture_output=True, text=True)
     lines = dict(line.split("=", 1) for line in printed.stdout.splitlines() if "=" in line)
     check("candidate list: printed for the workflow, with no name or address in it",
-          printed.returncode == 0 and lines.get("sites_count") == "2" and json.loads(lines.get("fast", "[]")) == [{"id": "java01"}]
+          printed.returncode == 0 and lines.get("sites_count") == "2" and json.loads(lines.get("fast", "[]")) == [{"id": "java01", "slot": 0}]
+          and lines.get("proxy_reserved") == "1"
           and "example.com" not in printed.stdout + printed.stderr and "Test Person" not in printed.stdout + printed.stderr, printed.stdout + printed.stderr)
+    narrowed = subprocess.run([sys.executable, str(ROOT / "tools" / "matrix.py"), folder, "--only", "py001"], capture_output=True, text=True)
+    lines = dict(line.split("=", 1) for line in narrowed.stdout.splitlines() if "=" in line)
+    check("candidate list: a run for one candidate keeps that candidate's numbers, and the watchers' proxies stay kept",
+          narrowed.returncode == 0 and [e["slot"] for e in json.loads(lines.get("linkedin_searches", "[]"))] == [2, 3, 4, 5]
+          and json.loads(lines.get("linkedin", "[]")) == [{"id": "py001", "slot": 2}] and lines.get("fast_count") == "0"
+          and lines.get("proxy_reserved") == "1" and "1 candidate(s) to scan" in narrowed.stderr, narrowed.stdout + narrowed.stderr)
 
 # --- 6. the free trial and the welcome mail -----------------------------------------------------------
 NOW = datetime.now(timezone.utc)

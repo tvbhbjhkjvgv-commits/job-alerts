@@ -12,6 +12,11 @@ workflows fan out over, as lines for $GITHUB_OUTPUT:
 
 A candidate whose free trial has ended is left out of every list.
 
+Every LinkedIn job also gets a number, "slot", and the count of fast-alert watchers is printed as
+proxy_reserved. With a list of proxies (the LINKEDIN_PROXIES secret) the two decide which proxy a
+job starts with: watcher n starts at proxy n, and the hourly jobs share the proxies after the
+watchers'. The numbers are counted over every candidate, so --only does not move them.
+
 Only candidate ids are printed (the log is public); names and addresses stay in the files.
 A file that cannot be read or fails the checks is skipped with a warning, so one bad file never
 stops the other candidates.
@@ -54,17 +59,18 @@ def read_candidates(folder: Path, only: List[str] | None = None) -> List[Dict[st
     return profiles
 
 
-def matrices(profiles: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, str]]]:
-    out: Dict[str, List[Dict[str, str]]] = {"linkedin_searches": [], "linkedin": [], "fast": [], "sites": [], "welcome": []}
+def matrices(profiles: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    out: Dict[str, List[Dict[str, Any]]] = {"linkedin_searches": [], "linkedin": [], "fast": [], "sites": [], "welcome": []}
     for profile in profiles:
         entry = {"id": profile["id"]}
         if profile["linkedin"]["enabled"]:
-            out["linkedin"].append(entry)
+            # The report job runs when the candidate's searches are over, so it takes the first one's number.
+            out["linkedin"].append({**entry, "slot": len(out["linkedin_searches"])})
             for place in core.linkedin_places(profile):
                 slug = re.sub(r"[^a-z0-9]+", "-", place.lower()).strip("-")
-                out["linkedin_searches"].append({**entry, "place": place, "slug": slug})
+                out["linkedin_searches"].append({**entry, "place": place, "slug": slug, "slot": len(out["linkedin_searches"])})
         if profile["fast_alert"]["enabled"]:
-            out["fast"].append(entry)
+            out["fast"].append({**entry, "slot": len(out["fast"])})
         if profile["career_sites"]["enabled"]:
             out["sites"].append(entry)
         if core.welcome_is_due(profile):
@@ -78,11 +84,17 @@ def main() -> int:
     parser.add_argument("--only", default="", help="Comma-separated candidate ids; empty = every enabled candidate")
     args = parser.parse_args()
     only = [x.strip().lower() for x in args.only.split(",") if x.strip()]
-    profiles = read_candidates(Path(args.folder), only)
-    for name, entries in matrices(profiles).items():
+    # Numbered over everyone first, narrowed afterwards: a run for one candidate keeps that candidate's numbers.
+    lists = matrices(read_candidates(Path(args.folder)))
+    reserved = len(lists["fast"])
+    if only:
+        lists = {name: [entry for entry in entries if entry["id"] in only] for name, entries in lists.items()}
+    for name, entries in lists.items():
         print(f"{name}={json.dumps(entries, separators=(',', ':'))}")
         print(f"{name}_count={len(entries)}")
-    print(f"::notice::{len(profiles)} candidate(s) to scan.", file=sys.stderr)
+    print(f"proxy_reserved={reserved}")
+    people = len({entry["id"] for entries in lists.values() for entry in entries})
+    print(f"::notice::{people} candidate(s) to scan.", file=sys.stderr)
     return 0
 
 

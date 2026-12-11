@@ -239,6 +239,95 @@ check("--dry-run: nothing sent", code == 0 and not sent["mail"] and not sent["pu
 check("--dry-run: preview written", preview.exists() and "jobs/view/700/" in preview.read_text(encoding="utf-8"))
 check("--dry-run: state file untouched", m.FAST_STATE_FILE.read_text(encoding="utf-8") == before)
 
+
+# --- 5. the watcher's beat: a scan every two minutes, and an alert within five ------------------------
+class Clock:
+    """A clock that only moves when the script sleeps or a stand-in scan says how long it took."""
+    now = began = 9000.0
+
+
+def run_watcher(minutes, took=(), watchers="3", stats=None, found=None, cut=()):
+    """Run the watcher as the workflow does, on the made-up clock. Returns what every scan was started with.
+
+    took: how long each scan takes (30 seconds when not given); found: what a scan returns, by its number;
+    cut: the numbers of the scans whose search ran out of time.
+    """
+    scans = []
+    took = list(took)
+
+    def timed_collect(**kwargs):
+        number = len(scans)
+        scans.append({"at": Clock.now - Clock.began, **kwargs})
+        Clock.now += took.pop(0) if took else 30.0
+        m.SEARCH_STATS.update(stats or {"pages": 4, "failed": 0, "next_term": number + 1})
+        m.SEARCH_STATS["cut"] = int(number in cut)
+        m.SEARCH_SEEN.update({f"99{number}"})
+        return [dict(j) for j in (found or {}).get(number, [])]
+
+    def sleep(seconds):
+        Clock.now += max(0.0, seconds)
+
+    real = (m.collect_jobs, m.time.monotonic, m.time.sleep)
+    m.collect_jobs, m.time.monotonic, m.time.sleep = timed_collect, lambda: Clock.now, sleep
+    Clock.began = Clock.now
+    os.environ["FAST_WATCHERS"] = watchers
+    sys.argv = ["job_match_runner.py", "--fast-alert", "--source", "guest", "--watch-minutes", str(minutes), "--interval-minutes", "2"]
+    try:
+        m.run()
+    finally:
+        m.collect_jobs, m.time.monotonic, m.time.sleep = real
+        os.environ.pop("FAST_WATCHERS", None)
+    return scans
+
+
+scans = run_watcher(12)
+check("the watcher scans every two minutes, from its start to the end of its watch",
+      [s["at"] for s in scans] == [0.0, 120.0, 240.0, 360.0, 480.0, 600.0, 720.0], str([s["at"] for s in scans]))
+check("the last scan of a run begins less than one interval before the end, so every watcher finishes together",
+      scans[-1]["at"] + 120 > 12 * 60 >= scans[-1]["at"])
+options = [s["search_options"] for s in scans]
+check("each scan may search for a minute and fetch descriptions for half a minute, no longer",
+      all(o["budget_seconds"] == m.FAST_SEARCH_BUDGET_SECONDS == 60 for o in options) and all(s["jd_budget_seconds"] == m.FAST_JD_BUDGET_SECONDS == 30 for s in scans))
+slowest_scan = m.FAST_SEARCH_BUDGET_SECONDS + m.FAST_JD_BUDGET_SECONDS + m.FAST_BRAIN_SECONDS
+check("an alert within five minutes: one interval to wait for the next scan, plus the slowest scan there can be",
+      "INTERVAL_MINUTES: '2'" in WORKFLOW and slowest_scan <= 120 and 2 * 60 + slowest_scan <= 5 * 60, str(slowest_scan))
+turns = [sorted(o["read_in_full"]) for o in options]
+check("every keyword is read in full once in five scans, and no scan carries more than its share of them",
+      sorted(term for turn in turns[:5] for term in turn) == sorted(m.SEARCH_TERMS) and turns[5] == turns[0]
+      and max(len(turn) for turn in turns) <= -(-len(m.SEARCH_TERMS) // m.FAST_FULL_SEARCH_EVERY), str(turns))
+check("a scan is told which cards the earlier scans dealt with", "990" in options[1]["known_ids"] and {"990", "991", "992"} <= options[3]["known_ids"]
+      and options[0]["caught_up"] is options[6]["caught_up"], str(sorted(options[3]["known_ids"]))[-80:])
+check("... and to start with the keyword the scan before it did not reach", [o["first_term"] for o in options] == [0, 1, 2, 3, 4, 5, 6], str([o["first_term"] for o in options]))
+check("the watcher takes the proxy kept for fast alerts", m.PROXY_FAST_JOB is True)
+
+scans = run_watcher(8, took=[150.0, 20.0])
+check("a scan that took longer than the interval is followed at once; after that the beat is two minutes again",
+      [s["at"] for s in scans] == [0.0, 150.0, 270.0, 390.0], str([s["at"] for s in scans]))
+
+slow_description = job(801, description="", company="Slow Description Ltd")
+scans = run_watcher(8, found={1: [slow_description], 2: [slow_description], 3: [job(801, company="Slow Description Ltd")]})
+handed = [[j["job_id"] for j in s["carried"]] for s in scans]
+check("a posting still waiting for its description is handed to the next scan, and again while it waits",
+      handed == [[], [], ["801"], ["801"], []], str(handed))
+check("... the search is told to pass it over: the scan asks for its description directly",
+      "801" in scans[2]["skip_ids"] and "801" in scans[2]["search_options"]["known_ids"] and "801" not in scans[1]["skip_ids"])
+check("... once the description has arrived it is judged like any other, and alerted",
+      "801" in scans[4]["skip_ids"] and any("Slow Description Ltd" in body for _, body in sent["mail"]), str(len(sent["mail"])))
+
+clear()
+scans = run_watcher(8, took=[70.0, 70.0, 20.0], cut={0, 1})
+check("a scan whose search ran out of time is followed by the next at once; the two-minute beat returns after it",
+      [s["at"] for s in scans] == [0.0, 70.0, 140.0, 260.0, 380.0], str([s["at"] for s in scans]))
+
+clear()
+refused = {"pages": 1, "failed": 1, "next_term": 0}
+scans = run_watcher(12, stats=refused)
+check("refused by LinkedIn, one watcher of several: it stays, so its candidate is never left unwatched", len(scans) == 7, str(len(scans)))
+scans = run_watcher(12, stats=refused, watchers="1")
+check("refused twice in a row, the only watcher: it stops, so the next run starts from a new address", len(scans) == 2, str(len(scans)))
+scans = run_watcher(12, stats={"pages": 6, "failed": 2, "next_term": 0}, watchers="1")
+check("some pages refused, others answered: the watcher carries on", len(scans) == 7, str(len(scans)))
+
 print()
 print("ALL PASS" if not failures else f"{len(failures)} FAILED: {failures}")
 sys.exit(1 if failures else 0)

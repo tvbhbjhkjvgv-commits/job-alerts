@@ -49,6 +49,9 @@ jobs:
       - name: Hyderabad fast alert
         run: python tests/test_fast_alert.py
 
+      - name: Proxy chains, time limits and the fast alert's searches (only this machine is contacted)
+        run: python tests/test_linkedin_requests.py
+
       - name: Company career sites
         run: python tests/test_company_portals.py
 
