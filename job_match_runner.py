@@ -2327,7 +2327,9 @@ FAST_COPY_TOLERANCE_MINUTES = 3.0
 # wanted plus a few seconds: one more every HOURLY_WINDOW_STEP_MINUTES, beginning again after
 # HOURLY_WINDOW_SPREAD_SECONDS. With 10 minutes and 600 seconds a question comes round again
 # after 100 hours, and a list reaches at most ten minutes further back than wanted (what is
-# older than the hours wanted is dropped card by card, as it always was).
+# older than the hours wanted is dropped card by card, as it always was). The round number
+# itself is never asked: it is the question everybody puts, so its list is the likeliest to be
+# a kept one.
 HOURLY_WINDOW_STEP_MINUTES = 10
 HOURLY_WINDOW_SPREAD_SECONDS = 600
 
@@ -2643,7 +2645,7 @@ def scrape_linkedin_guest_jobs(
     # question is not the one of an hour ago (see HOURLY_WINDOW_SPREAD_SECONDS); the number is
     # settled here, once, and every page of this search is asked with it.
     tpr_seconds = max(3600, int(float(hours) * 3600))
-    asked_seconds = tpr_seconds if watching else tpr_seconds + (_clock_minute() // HOURLY_WINDOW_STEP_MINUTES) % HOURLY_WINDOW_SPREAD_SECONDS
+    asked_seconds = tpr_seconds if watching else tpr_seconds + 1 + (_clock_minute() // HOURLY_WINDOW_STEP_MINUTES) % HOURLY_WINDOW_SPREAD_SECONDS
     f_tpr = f"r{asked_seconds}"
     # The fast alert asks for the last recent_minutes only - never for more than the whole window -
     # and, within `room`, for a number of seconds that follows the clock (see the docstring).

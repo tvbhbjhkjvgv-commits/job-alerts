@@ -951,14 +951,15 @@ check("the minute the numbers follow is the one on the clock", abs(m._clock_minu
 # --- 7c. the hourly report's search asks a new question too ----------------------------------------
 # Its question would be "the last 3600 seconds", hour after hour, and LinkedIn answered that one
 # with lists two to three hours old (measured on 11 December 2026). So it asks for a few seconds
-# more, which follow the clock: one more every ten minutes, beginning again after 600.
+# more, which follow the clock: one more every ten minutes, beginning again after 600 - and at
+# least one, because the round number is the question everybody asks.
 def kept_warnings():
     return [line for line in Recorder.lines if "lists it had kept" in line]
 
 
 HOUR = Board({"Python Developer": [(4470006000 + n, 4 * n + 2, n % 3 == 0) for n in range(13)]})   # 2 to 50 minutes old: two pages, five of them Easy Apply
-for minute, hours, expected in ((0, 1, "r3600"), (9, 1, "r3600"), (10, 1, "r3601"), (70, 1, "r3607"), (79, 1, "r3607"), (80, 1, "r3608"),
-                                (5999, 1, "r4199"), (6000, 1, "r3600"), (6070, 1, "r3607"), (70, 24, "r86407"), (5999, 24, "r86999")):
+for minute, hours, expected in ((0, 1, "r3601"), (9, 1, "r3601"), (10, 1, "r3602"), (70, 1, "r3608"), (79, 1, "r3608"), (80, 1, "r3609"),
+                                (5999, 1, "r4200"), (6000, 1, "r3601"), (6070, 1, "r3608"), (70, 24, "r86408"), (5999, 24, "r87000")):
     setup(HOUR.answer)
     Recorder.lines.clear()
     with FakeTime(minute=minute):
@@ -973,7 +974,7 @@ setup(HOUR.answer)
 with FakeTime(minute=69) as clock:
     found = search(delay=200, budget_seconds=3600)
 check("the number is settled once: a search that runs on into the next ten minutes asks every page of both queries with the one it began with",
-      windows() == ["r3606"] * 5 and clock.passed > 600 and len(found) == 13, f"{windows()} {clock.passed:.0f}s")
+      windows() == ["r3607"] * 5 and clock.passed > 600 and len(found) == 13, f"{windows()} {clock.passed:.0f}s")
 setup(HOUR.answer)
 with FakeTime(minute=70):
     search(known_ids=set(), worth_marking=never)
@@ -982,8 +983,8 @@ check("the watcher's numbers are its own: asked for the whole window, it asks fo
 LATER = {"Python Developer": [(4470006101, -50, False), (4470006102, -20, True), (4470006103, -5, False),
                               (4470006104, 30, False), (4470006105, 55, True)]}   # the last two are posted during the hour that follows
 for name, spread, numbers, second_expected, warned in (
-        ("the hourly search", 600, (["r3607"], ["r3613"]), {"4470006104": False, "4470006105": True}, []),
-        ("an hourly search that repeats its question", 1, (["r3600"], ["r3600"]), {},
+        ("the hourly search", 600, (["r3608"], ["r3614"]), {"4470006104": False, "4470006105": True}, []),
+        ("an hourly search that repeats its question", 1, (["r3601"], ["r3601"]), {},
          ["LinkedIn listed 4 card(s) older than the 60 minutes asked for, out of 4: lists it had kept, not current ones."])):
     real_spread = m.HOURLY_WINDOW_SPREAD_SECONDS
     m.HOURLY_WINDOW_SPREAD_SECONDS = spread
@@ -1021,8 +1022,8 @@ for minute, hours, posted, kept, warned in (
         (0, 1, ("12 minutes ago", "63 minutes ago"), 1, None),                          # three minutes over: LinkedIn's own slack
         (0, 1, ("12 minutes ago", "64 minutes ago"), 1, "1 card(s) older than the 60 minutes asked for, out of 2"),
         (0, 1, ("2 hours ago", "12 minutes ago", "3 hours ago"), 1, "2 card(s) older than the 60 minutes asked for, out of 3"),
-        (5999, 1, ("12 minutes ago", "72 minutes ago"), 1, None),                       # asked for 4199 seconds: just under 70 minutes
-        (5999, 1, ("12 minutes ago", "73 minutes ago"), 1, "1 card(s) older than the 69 minutes asked for, out of 2"),
+        (5999, 1, ("12 minutes ago", "73 minutes ago"), 1, None),                       # asked for 4200 seconds: 70 minutes
+        (5999, 1, ("12 minutes ago", "74 minutes ago"), 1, "1 card(s) older than the 70 minutes asked for, out of 2"),
         (0, 24, ("12 minutes ago", "23 hours ago", "1 day ago"), 2, None),
         (0, 24, ("12 minutes ago", "2 days ago"), 1, "1 card(s) older than the 1440 minutes asked for, out of 2")):
     setup(one_list(*posted))
@@ -1240,7 +1241,7 @@ setup(busy.answer)
 with FakeTime():
     found = search()
 check("... it is left to the hourly report, which reads the whole hour", "4470007901" in {j["job_id"] for j in found}
-      and all(window(url) == "r3600" for _, url in Net.calls))
+      and all(window(url) == "r3601" for _, url in Net.calls))
 
 # A posting whose description did not arrive is handed back to the next scan, which asks for it directly.
 POSTED = [(4470005001, 6, False), (4470005002, 9, False)]
