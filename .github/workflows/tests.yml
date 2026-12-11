@@ -52,6 +52,9 @@ jobs:
       - name: Proxy chains, time limits and the fast alert's searches (only this machine is contacted)
         run: python tests/test_linkedin_requests.py
 
+      - name: How long an opening waits for its fast alert (the whole watcher on a made-up clock)
+        run: python tests/test_alert_delay.py
+
       - name: Company career sites
         run: python tests/test_company_portals.py
 

@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Set, Tuple
-from urllib.parse import quote as url_quote, quote_plus, urlparse, urlsplit
+from urllib.parse import quote as url_quote, quote_plus, unquote, urlparse, urlsplit
 from zoneinfo import ZoneInfo
 
 try:
@@ -98,21 +98,24 @@ def _get_browser_headers() -> Dict[str, str]:
 
 class LinkedInBackoff:
     """Manages exponential backoff with jitter and Retry-After header parsing."""
-    def __init__(self, base_delay: float = 3.0, max_delay: float = 60.0, max_retries: int = 5):
+    def __init__(self, base_delay: float = 3.0, max_delay: float = 60.0, max_retries: int = 5,
+                 max_retry_after: float | None = None):
         self.base_delay = base_delay
         self.max_delay = max_delay
         self.max_retries = max_retries
+        # The longest Retry-After that is obeyed as LinkedIn states it (default: max_delay).
+        self.max_retry_after = max_delay if max_retry_after is None else max_retry_after
         self.failures = 0
 
     def wait_seconds(self, attempt: int, retry_after: str | None = None) -> float:
         if retry_after:
             try:
                 val = float(retry_after)
-                if 0 < val <= self.max_delay:
+                if 0 < val <= self.max_retry_after:
                     return val + random.uniform(0.5, 1.5)
             except ValueError:
                 pass
-        w = min(self.max_delay, self.base_delay * (2 ** attempt))
+        w = min(self.max_delay, self.base_delay * (2 ** max(0, min(int(attempt), 16))))
         return w + random.uniform(1.0, 3.0)
 
     def record_failure(self) -> None:
@@ -152,8 +155,9 @@ def _resolve_proxy(proxy_arg: str | None = None) -> str | None:
 # LinkedIn limits how often one address may ask, and a runner's own address is often refused. The
 # LINKEDIN_PROXIES secret is a list of proxies, one per line. Out of that list every scan job gets a
 # chain of its own: the proxy it starts with, the others it may move on to, and as the last link the
-# runner's own address. A link that LinkedIn refuses, or that cannot be reached, rests for a while
-# and the next link takes over at once, so nothing waits while another address is free.
+# runner's own address (on GitHub; on any other machine a proxy that was set is never passed over,
+# see _own_address_allowed). A link that LinkedIn refuses, or that cannot be reached, rests for a
+# while and the next link takes over at once, so nothing waits while another address is free.
 #
 #   one line of the secret       : http://user:password@host:port    (socks5://... works too)
 #   as proxy sellers print them  : host:port    or    host:port:user:password
@@ -167,10 +171,16 @@ def _resolve_proxy(proxy_arg: str | None = None) -> str | None:
 _PROXY_SCHEMES = ("http://", "https://", "socks5://", "socks5h://", "socks4://", "socks4a://")
 _NOT_A_PROXY = ("none", "null", "false", "undefined", "empty")
 _SOLD_PROXY_RE = re.compile(r"^([^\s:/@]+):(\d{1,5}):([^\s:@]+):(\S+)$")
+_PROXY_ADDRESS_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?$")  # host or [IPv6], and a port
 
 
 def _proxy_url(text: Any) -> str | None:
-    """One proxy as a URL, or None when the text is not a proxy address."""
+    """One proxy as a URL, or None when the text is not a proxy address.
+
+    The user name and password are everything before the last "@". They are written into the URL
+    percent-encoded, so that a password holding "#", "/", "?" or "@" is not read as part of the
+    address (which would give a proxy that never works, with nothing in the log to say why).
+    """
     p = str(text or "").strip()
     if not p or p.lower() in _NOT_A_PROXY or "host:port" in p or "example.com" in p:
         return None
@@ -183,14 +193,23 @@ def _proxy_url(text: Any) -> str | None:
             host, port, user, password = sold.groups()
             p = f"{url_quote(user, safe='')}:{url_quote(password, safe='')}@{host}:{port}"
         p = f"http://{p}"
+    scheme, _, rest = p.partition("://")
+    login, at, address = rest.rpartition("@")
+    address = address.rstrip("/")
+    if at:
+        user, colon, password = login.partition(":")
+        if not user:
+            return None
+        login = url_quote(unquote(user), safe="") + (":" + url_quote(unquote(password), safe="") if colon else "")
+    if not _PROXY_ADDRESS_RE.match(address):
+        return None
     try:
-        parts = urlsplit(p)
-        host, port = parts.hostname, parts.port
+        port = urlsplit(f"{scheme}://{address}").port  # ValueError for a port above 65535
     except ValueError:
         return None
-    if not host or (bare and port is None):
+    if bare and port is None:
         return None
-    return p
+    return f"{scheme}://{login + '@' if at else ''}{address}"
 
 
 def proxy_pool(text: str | None = None) -> List[str]:
@@ -248,20 +267,25 @@ def _env_int(name: str) -> int | None:
 class ProxyChain:
     """The addresses one scan job asks LinkedIn from, in the order it tries them.
 
-    The links are this job's proxies, and the last link is always the runner's own address. A link
-    that was refused rests and the next one is used; once rested it is used again, so a job keeps
-    to the front of its own chain whenever it can.
+    The links are this job's proxies and, as the last link, the machine's own address (None) -
+    unless the job is to keep to its proxies (direct=False). A link that was refused rests and the
+    next one is used; once rested it is used again, so a job keeps to the front of its own chain
+    whenever it can.
     """
 
     DIRECT = "this runner's own address"
     FIRST_FAILURE_SECONDS = 30.0   # rest of a proxy that could not be reached once
     UNREACHABLE_SECONDS = 600.0    # ... and twice in a row: it is asked again ten minutes later
+    # A proxy that cannot be reached is down for every kind of request, so that much is kept for all
+    # the chains of this process together: proxy -> [failures in a row, rests until]. A refusal is
+    # LinkedIn's answer to one kind of request, and stays with the chain it happened in.
+    _unreachable: Dict[str, List[float]] = {}
 
-    def __init__(self, proxies: Sequence[str] = (), names: Sequence[str] = ()) -> None:
-        self.links: List[str | None] = [*proxies, None]
-        self.names: List[str] = [*(names or [f"proxy {n}" for n in range(1, len(proxies) + 1)]), self.DIRECT]
+    def __init__(self, proxies: Sequence[str] = (), names: Sequence[str] = (), direct: bool = True) -> None:
+        own = direct or not proxies
+        self.links: List[str | None] = [*proxies] + ([None] if own else [])
+        self.names: List[str] = [*(names or [f"proxy {n}" for n in range(1, len(proxies) + 1)])] + ([self.DIRECT] if own else [])
         self._rested_at = [0.0] * len(self.links)
-        self._errors = [0] * len(self.links)
         self._refused = [0] * len(self.links)
         self._sessions: Dict[int, Any] = {}
         self.refusals = 0  # refusals in a row, over every link, since the last request that was answered
@@ -279,14 +303,21 @@ class ProxyChain:
         """How often in a row this link has been refused."""
         return self._refused[index]
 
+    def rests_until(self, index: int) -> float:
+        """The moment (on time.monotonic's clock) from which this link may be asked again."""
+        link = self.links[index]
+        down = self._unreachable.get(link) if link is not None else None
+        return max(self._rested_at[index], down[1] if down else 0.0)
+
     def next_link(self) -> Tuple[int, float]:
         """(link to use, seconds to wait first). The wait is 0 unless every link is resting."""
         now = time.monotonic()
-        for index, rested_at in enumerate(self._rested_at):
+        until = [self.rests_until(index) for index in range(len(self.links))]
+        for index, rested_at in enumerate(until):
             if rested_at <= now:
                 return index, 0.0
-        index = min(range(len(self.links)), key=self._rested_at.__getitem__)
-        return index, self._rested_at[index] - now
+        index = min(range(len(until)), key=until.__getitem__)
+        return index, until[index] - now
 
     def refused(self, index: int, seconds: float) -> None:
         """LinkedIn refused a request from this link: leave the link alone for `seconds`."""
@@ -296,16 +327,22 @@ class ProxyChain:
 
     def failed(self, index: int, seconds: float = 0.0) -> None:
         """The request did not get through this link at all."""
-        self._errors[index] += 1
+        now = time.monotonic()
         rest = max(0.0, seconds)
-        if self.links[index] is not None:
-            rest = max(rest, self.UNREACHABLE_SECONDS if self._errors[index] >= 2 else self.FIRST_FAILURE_SECONDS)
-        self._rested_at[index] = max(self._rested_at[index], time.monotonic() + rest)
+        link = self.links[index]
+        if link is None:
+            self._rested_at[index] = max(self._rested_at[index], now + rest)
+            return
+        down = self._unreachable.setdefault(link, [0, 0.0])
+        down[0] += 1
+        rest = max(rest, self.UNREACHABLE_SECONDS if down[0] >= 2 else self.FIRST_FAILURE_SECONDS)
+        down[1] = max(down[1], now + rest)
 
     def worked(self, index: int) -> None:
         self.refusals = 0
-        self._errors[index] = 0
         self._refused[index] = 0
+        if self.links[index] is not None:
+            self._unreachable.pop(self.links[index], None)
 
     def new_sessions(self) -> None:
         """Start the next stretch of requests without the cookies of the last one."""
@@ -337,17 +374,33 @@ PROXY_FAST_JOB = False
 _CHAINS: Dict[Tuple[str, bool, str], ProxyChain] = {}
 
 
+def _own_address_allowed() -> bool:
+    """Whether a job that has proxies may also ask from the machine's own address when they fail.
+
+    On a GitHub runner, yes: the address is GitHub's, and a scan that still works is worth more.
+    Anywhere else a proxy that was set is never passed over, unless LINKEDIN_DIRECT_FALLBACK=1.
+    """
+    wish = os.environ.get("LINKEDIN_DIRECT_FALLBACK", "").strip().lower()
+    if wish in ("1", "true", "yes", "on"):
+        return True
+    if wish in ("0", "false", "no", "off"):
+        return False
+    return os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+
+
 def linkedin_chain(proxy_arg: str | None = None, lane: str = "search") -> ProxyChain:
     """This job's chain for one kind of request, built once.
 
     From the LINKEDIN_PROXIES list when there is one, else from the single --proxy / LINKEDIN_PROXY,
-    else the runner's own address alone.
+    else the machine's own address alone.
     """
     key = (proxy_arg or "", PROXY_FAST_JOB, lane)
     chain = _CHAINS.get(key)
     if chain is not None:
         return chain
     announce = not any(known[:2] == key[:2] for known in _CHAINS)
+    direct = _own_address_allowed()
+    last = "this runner's own address is the last resort" if direct else "this machine's own address is not used"
     pool = proxy_pool()
     if pool:
         slot = _env_int("PROXY_SLOT")
@@ -356,17 +409,19 @@ def linkedin_chain(proxy_arg: str | None = None, lane: str = "search") -> ProxyC
             who = f"{(PROFILE or {}).get('id', '')}|{'fast' if PROXY_FAST_JOB else 'hourly'}"
             slot = zlib.crc32(who.encode("utf-8"))
         order = proxy_order(len(pool), slot, _env_int("PROXY_RESERVED") or 0, fast=PROXY_FAST_JOB)
-        chain = ProxyChain([pool[i] for i in order], [f"proxy {i + 1}" for i in order])
+        if not order and not direct:
+            order = proxy_order(len(pool), slot)  # all are kept for the fast alert, but the own address is not to be used
+        chain = ProxyChain([pool[i] for i in order], [f"proxy {i + 1}" for i in order], direct=direct)
         if announce and order:
-            LOG.info("LinkedIn is asked through %d of the %d proxies in LINKEDIN_PROXIES, starting at proxy %d; "
-                     "this runner's own address is the last resort.", len(order), len(pool), order[0] + 1)
+            LOG.info("LinkedIn is asked through %d of the %d proxies in LINKEDIN_PROXIES, starting at proxy %d; %s.",
+                     len(order), len(pool), order[0] + 1, last)
         elif announce:
             LOG.info("All %d proxies in LINKEDIN_PROXIES are kept for the fast alert; this job asks from this runner's own address.", len(pool))
     else:
         single = _resolve_proxy(proxy_arg)
-        chain = ProxyChain([single] if single else [], ["the proxy"] if single else [])
+        chain = ProxyChain([single] if single else [], ["the proxy"] if single else [], direct=direct)
         if announce and single:
-            LOG.info("LinkedIn is asked through the one proxy that is set; this runner's own address is the last resort.")
+            LOG.info("LinkedIn is asked through the one proxy that is set; %s.", last)
     _CHAINS[key] = chain
     return chain
 
@@ -2263,12 +2318,15 @@ def _search_url(term: str, loc: str, f_tpr: str, easy: bool, start: int, newest_
     )
 
 
-def _get_search_page(chain: ProxyChain, url: str, backoff: LinkedInBackoff, deadline: float, what: str) -> Any:
+def _get_search_page(chain: ProxyChain, url: str, backoff: LinkedInBackoff, deadline: float, what: str,
+                     by_streak: bool = False) -> Any:
     """One search page, asked through the chain. None when LinkedIn kept refusing it.
 
     A refused link rests and the next link is asked at once; only when every link is resting does
     this wait. Raises _SearchCutShort when the time is up, or would be before a link is rested.
     Counts the page in SEARCH_STATS: "pages" once it was asked for, "failed" when it was not answered.
+    by_streak: the wait after a refusal follows how often in a row that link has been refused, over
+    all the pages asked for, and not the number of the try at this one page.
     """
     allowed = backoff.max_retries + len(chain) - 1
     tries = 0
@@ -2299,17 +2357,18 @@ def _get_search_page(chain: ProxyChain, url: str, backoff: LinkedInBackoff, dead
             continue
         if r.status_code in (429, 403, 999):
             # With one address the wait grows with each try at this page, as it always did. With
-            # several, a link that keeps being refused rests longer each time it is refused.
-            step = tries - 1 if len(chain) == 1 else chain.streak(index)
+            # several, or when asked to (by_streak, the fast alert), a link that keeps being refused
+            # rests longer each time, whichever page is being asked for, until it is answered again.
+            step = chain.streak(index) if by_streak or len(chain) > 1 else tries - 1
             rest = backoff.wait_seconds(step, r.headers.get("Retry-After"))
             chain.refused(index, rest)
+            if chain.refusals >= allowed:
+                LOG.error("Backoff exhausted on LinkedIn guest API. Skipping %s.", what)
+                break
             if len(chain) == 1:
                 LOG.warning("Rate limit (HTTP %d). Waiting %.1fs before retry...", r.status_code, rest)
             else:
                 LOG.warning("Rate limit (HTTP %d) at %s; it rests %.0fs.", r.status_code, chain.name(index), rest)
-            if chain.refusals >= allowed:
-                LOG.error("Backoff exhausted on LinkedIn guest API. Skipping %s.", what)
-                break
         else:
             LOG.warning("LinkedIn returned HTTP %d for %s", r.status_code, what)
             time.sleep(2.0)
@@ -2388,7 +2447,8 @@ def _newest_first(ages: Sequence[float | None]) -> bool:
     """The cards of a page run from the newest posting to the oldest, so LinkedIn did sort it by date."""
     if not ages or any(age is None for age in ages):
         return False
-    return all(later >= earlier - 0.05 for earlier, later in zip(ages, ages[1:]))
+    step = 1.0 / 60  # two cards of the same minute may stand either way round
+    return ages[-1] >= ages[0] and all(later >= earlier - step for earlier, later in zip(ages, ages[1:]))
 
 
 def scrape_linkedin_guest_jobs(
@@ -2401,9 +2461,10 @@ def scrape_linkedin_guest_jobs(
     empty_pages_to_stop: int = 2,
     budget_seconds: float | None = None,
     known_ids: Set[str] | None = None,
-    caught_up: Set[str] | None = None,
+    caught_up: Dict[str, Set[str]] | None = None,
     read_in_full: Set[str] | None = None,
     first_term: int = 0,
+    look_back_hours: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """
     Direct live guest-endpoint scraper for LinkedIn jobs.
@@ -2419,19 +2480,29 @@ def scrape_linkedin_guest_jobs(
     cards it has already dealt with. Its searches ask for the newest postings first, and:
       - the second query, which only tells Easy Apply apart, is made for a search that returned a
         posting not in known_ids, and skipped otherwise;
-      - a search ends at the first page that holds nothing new, when all of this is true: the
-        search is in caught_up, its keyword is not in read_in_full, and LinkedIn really sorted that
-        page by date. caught_up is the watcher's list of searches ("keyword|place") whose last
-        reading was complete: it is added to and taken from here. A search that was refused or ran
-        out of time is read in full next time, so nothing between the top and the known part is
-        skipped. read_in_full names the keywords whose turn it is to be read in full anyway.
+      - a search ends at the first page on which it shows nothing it has not shown before, when
+        all of this is true: the search is in caught_up, its keyword is not in read_in_full, and
+        LinkedIn really sorted that page by date. caught_up is the watcher's record of the searches
+        ("keyword|place") whose last reading was complete, each with the cards it has shown; it is
+        added to and taken from here. What the search itself has shown is what counts, not what
+        the watcher knows: a posting known from another keyword's search can stand above one that
+        is not. A search that was refused or ran out of time is read in full next time, so nothing
+        between the top and the part it has shown is skipped. read_in_full names the keywords
+        whose turn it is to be read in full anyway. A keyword whose turn it was, and whose search
+        never began, is read in full by the next search instead.
+      - nor does a search end before it has reached postings look_back_hours old: a posting that
+        LinkedIn shows late stands among older ones, not at the top.
       - every search is first asked for its newest page, beginning with keyword number first_term:
         whatever was posted since the last scan stands there, and a search that can end early is
-        finished by it when nothing is new. What is left of the time goes to the deeper pages, the
-        searches that can end early before the full readings. When the time runs out, the next
-        search begins where this one stopped (SEARCH_STATS["next_term"]), so each gets its turn.
-      - the wait after a refusal stays short (the whole search has a minute), and every page has
-        its own tries; the time limit, not a count of refusals, ends a search that is refused.
+        finished by it when nothing is new. What is left of the time goes to the deeper pages:
+        first the searches that hold something new (their second query marks it Easy Apply; when
+        the time runs out before that, it goes out without the mark), then the others that can
+        end early, the full readings last. When the time runs out, the next search begins where
+        this one stopped (SEARCH_STATS["next_term"]), so each gets its turn.
+      - the wait after a refusal starts short (the whole search has a minute) and grows while the
+        same address goes on being refused, whichever page is asked for; a Retry-After of up to a
+        minute is obeyed. Every page has its own tries: the time limit, not a count of refusals,
+        ends a search that is refused.
     """
     if requests is None or BeautifulSoup is None:
         LOG.error("requests or beautifulsoup4 not installed. Cannot run live LinkedIn scraper.")
@@ -2444,7 +2515,10 @@ def scrape_linkedin_guest_jobs(
     terms = list(keywords_list) if keywords_list else list(SEARCH_TERMS)
     locs = list(locations_list) if locations_list else list(SEARCH_LOCATIONS)
     watching = known_ids is not None
-    backoff = LinkedInBackoff(max_delay=12.0) if watching else LinkedInBackoff()
+    # The fast alert: short waits, growing while a link goes on being refused, and a Retry-After of
+    # up to a minute obeyed as LinkedIn states it (the link then rests into the next pass).
+    backoff = LinkedInBackoff(max_delay=24.0, max_retry_after=60.0) if watching else LinkedInBackoff()
+    look_back = max(0.0, float(look_back_hours))
     first_term = first_term % len(terms) if terms else 0
     terms = terms[first_term:] + terms[:first_term]
 
@@ -2489,7 +2563,8 @@ def scrape_linkedin_guest_jobs(
         while consecutive_empty < empty_pages_to_stop and time.monotonic() <= search_deadline:
             if watching:
                 chain.refusals = 0  # each page has its own tries; the time limit ends a search that is refused
-            resp = _get_search_page(chain, _search_url(term, loc, f_tpr, easy, start, watching), backoff, search_deadline, what)
+            resp = _get_search_page(chain, _search_url(term, loc, f_tpr, easy, start, watching), backoff, search_deadline, what,
+                                    by_streak=watching)
             if resp is None:
                 ending["refused"] = True
             cards = BeautifulSoup(resp.text, "html.parser").find_all("li") if resp is not None and resp.text.strip() else []
@@ -2547,6 +2622,8 @@ def scrape_linkedin_guest_jobs(
         """
         search = f"{term}|{loc}"
         may_stop = can_end_early(term, loc)
+        shown: Set[str] = set((caught_up or {}).get(search, ()))  # the cards this search has shown before
+        showing: Set[str] = set()                                 # ... and the ones it shows now
         fresh = 0   # postings of this search that the watcher has not dealt with before
         kept = 0
         ending: Dict[str, bool] = {}
@@ -2561,8 +2638,9 @@ def scrape_linkedin_guest_jobs(
                         continue
                     job_id, age, rec = parsed
                     SEARCH_SEEN.add(job_id)
+                    showing.add(job_id)
                     ages.append(age)
-                    if rec is not None and job_id not in known_ids:
+                    if rec is not None and job_id not in shown:
                         news += 1
                     if job_id in seen_ids:
                         continue
@@ -2576,16 +2654,18 @@ def scrape_linkedin_guest_jobs(
                         fresh += 1
                 if kept >= per_term_cap:
                     break
-                if may_stop and not news and _newest_first(ages):
+                if may_stop and not news and _newest_first(ages) and ages[-1] >= look_back:
                     complete = True
                     break
-                yield True
+                yield "news" if fresh else "more"
             complete = (complete or ending.get("reached_end", False)) and not ending.get("refused", False)
         finally:
             # Also when the time ran out in the middle (_SearchCutShort), or the caller closed this
             # search before its last page (GeneratorExit): then the search is not caught up.
-            if caught_up is not None:
-                (caught_up.add if complete else caught_up.discard)(search)
+            if caught_up is not None and complete:
+                caught_up[search] = shown | showing
+            elif caught_up is not None:
+                caught_up.pop(search, None)
         if not fresh:
             return
         # Something new: the Easy Apply query tells which of it can be applied to on LinkedIn itself.
@@ -2599,7 +2679,7 @@ def scrape_linkedin_guest_jobs(
                 job_id, age, rec = parsed
                 SEARCH_SEEN.add(job_id)
                 ages.append(age)
-                if rec is not None and job_id not in known_ids:
+                if rec is not None and job_id not in shown:
                     news += 1
                 if job_id in by_id:
                     by_id[job_id]["is_easy_apply"] = True
@@ -2610,8 +2690,8 @@ def scrape_linkedin_guest_jobs(
                         collected.append(rec)
                         by_id[job_id] = rec
             # What is new stands at the top of this list too - but only when the list above was
-            # read from the top down to the known part. After a full reading, read this in full.
-            if may_stop and not news and _newest_first(ages):
+            # read from the top down to the part shown before. After a full reading, read this in full.
+            if may_stop and not news and _newest_first(ages) and ages[-1] >= look_back:
                 break
 
     terms_done = 0
@@ -2637,6 +2717,7 @@ def scrape_linkedin_guest_jobs(
         searches = [(place, newest_only(term, loc)) for place, term in enumerate(terms) for loc in locs]
         unfinished = {place: len(locs) for place in range(len(terms))}
         deeper: List[Tuple[int, Any]] = []
+        with_news: Set[int] = set()
         begun: Set[int] = set()
         first_pages_read = False
         at = 0
@@ -2653,13 +2734,17 @@ def scrape_linkedin_guest_jobs(
                 at = place
                 if time.monotonic() > search_deadline:
                     raise _SearchCutShort()
-                if next(search, False):
-                    deeper.append((place, search))
-                else:
+                step = next(search, None)
+                if step is None:
                     ended(place)
+                else:
+                    deeper.append((place, search))
+                    if step == "news":
+                        with_news.add(place)
             first_pages_read = True
-            # Then the rest of each: the searches that can end early first, the full readings after them.
-            deeper.sort(key=lambda entry: entry[0] not in quick)
+            # Then the rest of each. First the searches that hold something new, so that it goes out
+            # with its Easy Apply mark; then those that can end early; the full readings last.
+            deeper.sort(key=lambda entry: (entry[0] not in with_news, entry[0] not in quick))
             for place, search in deeper:
                 begun.add(place)
                 if time.monotonic() > search_deadline:
@@ -2673,6 +2758,13 @@ def scrape_linkedin_guest_jobs(
             for _, search in searches:
                 search.close()  # a search stopped before its last page is not caught up (see newest_only)
         terms_done = sum(1 for left in unfinished.values() if not left)
+        # A keyword whose turn it was to be read in full, and whose search never began: it is read in
+        # full next time instead (a search that began and was cut is not caught up either, see above).
+        if caught_up is not None:
+            for place, term in enumerate(terms):
+                if unfinished[place] and term in (read_in_full or ()):
+                    for loc in locs:
+                        caught_up.pop(f"{term}|{loc}", None)
         if not first_pages_read:
             resume = at  # the keyword whose newest page was not read
         else:
@@ -2712,10 +2804,12 @@ async def _async_fetch_jd(
     url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job['job_id']}"
     headers = _get_browser_headers()
     tally = {} if tally is None else tally
+    # A proxy that is down should cost seconds, not the whole wait for an answer.
+    timeout = aiohttp.ClientTimeout(total=15, connect=8) if proxy else aiohttp.ClientTimeout(total=15)
     async with sem:
-        for _ in range(2):
+        for attempt in range(2):
             try:
-                async with session.get(url, headers=headers, proxy=proxy, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                async with session.get(url, headers=headers, proxy=proxy, timeout=timeout) as r:
                     if r.status == 200:
                         text = await r.text()
                         _parse_jd_html_into_job(job, text, hours)
@@ -2723,7 +2817,8 @@ async def _async_fetch_jd(
                         return job
                     elif r.status in (429, 403, 999):
                         tally["refused"] = tally.get("refused", 0) + 1
-                        await asyncio.sleep(2.0 + random.uniform(1.0, 2.0))
+                        if attempt == 0:
+                            await asyncio.sleep(2.0 + random.uniform(1.0, 2.0))
             except Exception as e:
                 tally["failed"] = tally.get("failed", 0) + 1
                 LOG.debug("Async JD error for %s: %s", job["job_id"], type(e).__name__)
@@ -2848,10 +2943,13 @@ def enrich_linkedin_jds(
 
     # The quick pass asks for all of them at once through the first link that is not resting.
     # aiohttp speaks to plain HTTP proxies only; through any other link the slow pass does the work.
-    index, _ = chain.next_link()
+    # With several links, one that is resting is not asked this way; the slow pass waits for it.
+    index, wait = chain.next_link()
     link = chain.proxy(index)
-    if HAS_AIOHTTP and aiohttp and (link is None or link.lower().startswith("http://")):
+    usable = wait <= 0 or len(chain) == 1
+    if HAS_AIOHTTP and aiohttp and usable and (link is None or link.lower().startswith("http://")):
         tally: Dict[str, int] = {}
+        gave_up = False
 
         async def _run():
             sem = asyncio.Semaphore(max_concurrency)
@@ -2866,15 +2964,16 @@ def enrich_linkedin_jds(
             else:
                 asyncio.run(asyncio.wait_for(_run(), timeout=max(1.0, budget_seconds * 0.6)))
         except Exception as exc:
+            gave_up = True
             LOG.warning("Async JD fetch encountered %s. Falling back to sync.", type(exc).__name__)
         if len(chain) > 1:
             # Tell the slow pass which link to begin with. With one address there is nothing to choose.
             if tally.get("refused", 0) > tally.get("ok", 0):
                 chain.refused(index, 20.0)
-            elif tally.get("failed", 0) and not tally.get("ok", 0):
-                chain.failed(index, 20.0)
             elif tally.get("ok", 0):
                 chain.worked(index)
+            elif tally.get("failed", 0) or gave_up:
+                chain.failed(index, 20.0)  # nothing came back through it, not even a refusal
 
     if budget_seconds is None:
         _fetch_missing_descriptions(to_enrich, chain, hours)
@@ -3073,7 +3172,10 @@ def collect_jobs(
     have = {job["job_id"] for job in accepted}
     for job in carried or []:
         age = _verified_posting_age(job)
-        if str(job.get("job_id")) in have or age is None or age >= float(hours):
+        if str(job.get("job_id")) in have:
+            continue
+        if age is None or age >= float(hours):
+            LOG.info("Posting %s left the %.1fh window before its description arrived; it is dropped.", job.get("job_id"), hours)
             continue
         # The age is as of now, so the moment it was taken moves with it.
         job["age_hours"] = round(age, 3)
@@ -3951,6 +4053,11 @@ FAST_BRAIN_SECONDS = 25.0
 # that LinkedIn listed out of order, every keyword is still read in full on every fifth pass - not
 # all keywords on the same pass, but each on its own, so that no pass carries the whole load.
 FAST_FULL_SEARCH_EVERY = 5
+# ... and a search does not end before it has reached postings this old, even when nothing on the
+# page is new: a posting that LinkedIn shows late, among older ones, is then still found at once.
+FAST_LOOK_BACK_MINUTES = 15.0
+# The shortest time from the start of one pass to the start of the next, however the pass ended.
+FAST_HURRY_GAP_SECONDS = 30.0
 WORK_MODE_UNKNOWN = "work mode not stated"
 
 # LinkedIn's public job page has no work-mode field and its public search ignores the work-mode
@@ -4225,9 +4332,9 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
     """One scan of Hyderabad: judge the postings not judged before and send an alert if one qualifies.
 
     watch: what the watcher remembers from one pass to the next of the same run - the number of
-    passes, the cards already dealt with ("seen"), the searches whose last reading was complete
-    ("caught_up"), the postings still waiting for their description ("carried"), and the keyword
-    the next search begins its full readings with.
+    passes, the cards already dealt with ("seen"), the searches whose last reading was complete and
+    what each has shown ("caught_up"), the postings still waiting for their description
+    ("carried"), and the keyword the next search begins with.
     """
     RUN_NOTES.clear()
     SEARCH_STATS.update(pages=0, failed=0, cut=0)
@@ -4249,10 +4356,11 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
             "empty_pages_to_stop": 1, "budget_seconds": FAST_SEARCH_BUDGET_SECONDS,
             # Newest first, and no further than the postings are new (see scrape_linkedin_guest_jobs).
             "known_ids": set(state["decided"]) | seen | carried_ids,
-            "caught_up": watch.setdefault("caught_up", set()),
+            "caught_up": watch.setdefault("caught_up", {}),
             # Each keyword's turn to be read in full comes round every FAST_FULL_SEARCH_EVERY passes.
             "read_in_full": {term for place, term in enumerate(keywords) if (number + place) % FAST_FULL_SEARCH_EVERY == 0},
             "first_term": int(watch.get("first_term", 0)),
+            "look_back_hours": FAST_LOOK_BACK_MINUTES / 60.0,
         },
         jd_budget_seconds=FAST_JD_BUDGET_SECONDS,
         carried=carried,
@@ -4262,7 +4370,8 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
     candidates = []
     still_waiting: List[Dict[str, Any]] = []
     for job in jobs:
-        if is_hyderabad_job(job) and title_is_eligible(job) and not str(job.get("description") or "").strip():
+        if (is_hyderabad_job(job) and title_is_eligible(job) and location_is_eligible(job)
+                and not str(job.get("description") or "").strip()):
             still_waiting.append(job)  # LinkedIn did not return the description; the next pass asks again
             continue
         state["decided"][str(job["job_id"])] = now_iso
@@ -4357,8 +4466,10 @@ def run_fast_alert(args: argparse.Namespace) -> int:
         if alone and shut_out >= 2:
             LOG.warning("LinkedIn refused every search of the last two passes; stopping early so the next run starts from a new address.")
             break
-        if not SEARCH_STATS.get("cut"):
-            time.sleep(max(0.0, started + interval - time.monotonic()))
+        # After a search that ran out of time the next pass begins at once - though never sooner
+        # than FAST_HURRY_GAP_SECONDS after this one began, so that nothing can make the passes spin.
+        gap = FAST_HURRY_GAP_SECONDS if SEARCH_STATS.get("cut") else interval
+        time.sleep(max(0.0, started + min(gap, interval) - time.monotonic()))
     LOG.info("Hyderabad watcher finished: %d pass(es), %d failed.", passes, crashed)
     if crashed == passes:
         return 1

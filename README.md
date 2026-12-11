@@ -7,7 +7,7 @@ per candidate:
 | Alert | What it does | How often |
 |---|---|---|
 | **LinkedIn hourly** | New LinkedIn postings from the last hour in the candidate's cities, mailed when one reaches the candidate's skill match | Every hour |
-| **Fast alert** | One city of the candidate's choice is searched on LinkedIn; a fitting new opening is sent at once | Every 2 minutes; the alert follows within 5 minutes of the opening showing in LinkedIn's search |
+| **Fast alert** | One city of the candidate's choice is searched on LinkedIn; a fitting new opening is sent at once | Every 2 minutes; the alert follows within 5 minutes of the opening showing in LinkedIn's search ([what can delay it](#how-fast-the-fast-alert-is)) |
 | **Career pages** | New openings read from companies' own career sites, checked against the candidate's years of experience | Every hour |
 
 Everything runs on GitHub Actions. This repository holds the code and is public; the candidates'
@@ -85,22 +85,27 @@ To stop everything: disable "Timer Watchdog", then cancel the waiting "Hourly Ti
 
 ### How fast the fast alert is
 
-A watcher scans its candidate's city every 2 minutes (`INTERVAL_MINUTES` in `fast-alert.yml`). From the moment LinkedIn's search shows an opening, its alert is out within 5 minutes:
+A watcher scans its candidate's city every 2 minutes (`INTERVAL_MINUTES` in `fast-alert.yml`). From the moment LinkedIn's search shows an opening, its alert is out within 5 minutes, as long as LinkedIn answers the watcher or one of its proxies:
 
 - at most one interval, 2 minutes, until the next scan asks;
 - plus that scan. It is kept to about 2 minutes at its very slowest: a minute of searching, half a minute for the job descriptions, 25 seconds for the AI reader (`FAST_SEARCH_BUDGET_SECONDS` and its neighbours in `job_match_runner.py`). A normal scan takes well under a minute.
 
 To stay inside that:
 
-- **The newest page of every search comes first.** Whatever was posted since the last scan stands there, and a search with nothing new costs one request. Only then does the scan read deeper: the searches that have news, any search that was refused or cut short the time before, and one full reading of each keyword every fifth scan, the keywords taking turns (this catches a posting LinkedIn listed out of order).
+- **The newest page of every search comes first.** Whatever was posted since the last scan stands there, and a quiet search with nothing new costs one request. Only then does the scan read deeper: the searches that have news, any search that was refused or cut short the time before, and one full reading of each keyword every fifth scan, the keywords taking turns.
+- **No search ends before it has reached postings 15 minutes old.** LinkedIn sometimes shows a posting late, among older ones instead of at the top. One that is up to 15 minutes old when it first shows is still found by the next scan.
 - **Descriptions are asked for newest posting first.** A posting whose description did not arrive is handed to the next scan, which asks for it directly instead of searching for it again.
-- **A scan that ran out of time is followed by the next at once**, and that one carries on where the first stopped. So a watcher that LinkedIn is refusing keeps trying, with a short wait after each refusal, instead of sitting out the rest of its 2 minutes.
+- **A scan that ran out of time is followed by the next at once** (though never sooner than 30 seconds after it began), and that one carries on where the first stopped. So a watcher that LinkedIn is refusing keeps trying instead of sitting out the rest of its 2 minutes.
 
 What this cannot shorten:
 
 - **LinkedIn's own delay.** The 5 minutes count from when the opening appears in LinkedIn's public search, not from when the employer pressed "post".
-- **A refused search.** When LinkedIn refuses a watcher's address, every request costs a wait. In a simulation with half of all requests refused, nine alerts in ten were still out within 3 minutes and the slowest took 6; when an address is refused outright for minutes, the alert comes when LinkedIn answers again. Proxies (below) are the cure: with them a refused address costs no time.
+- **A posting shown late and far down.** One that is already more than 15 minutes old when LinkedIn first shows it, on a page the scan does not reach, waits for its keyword's full reading: up to 10 minutes more.
+- **A refused search.** When LinkedIn refuses a watcher's address, the watcher waits before it asks again: 4 seconds at first, up to 25 while the refusals go on, and as long as LinkedIn says when it names a time. Measured with half of all requests refused, the median alert is still out in under 2 minutes and nearly all within 5; with seven in ten refused, about one alert in ten takes longer than 5 minutes; an address that is shut out altogether delivers when LinkedIn answers again. Proxies (below) are the cure: with them a refused address costs no time.
+- **The Easy Apply mark.** It comes from a second query. When a scan runs out of time before that query, the alert goes out without the mark rather than wait for it.
 - **The change of runs.** Every 25 minutes one run ends and the next begins, which adds about half a minute once.
+
+The figures above are measured, not estimated: `python tests/test_alert_delay.py --all` runs the whole watcher against a stand-in for LinkedIn on a made-up clock and prints how long every opening waited. The first part of it runs with the other tests on every change.
 
 ### Proxies (optional)
 
@@ -118,13 +123,16 @@ socks5://user:password@host:port
 Out of that list every scan job gets a chain of its own:
 
 - **Fast alert:** watcher 1 starts at proxy 1, watcher 2 at proxy 2, and so on. No other job starts with a watcher's proxy.
-- **LinkedIn hourly:** the search and report jobs share the proxies after the watchers', each job starting at a different one.
-- **When a proxy is refused or cannot be reached** it rests, and the job moves to the next proxy at once, without waiting. It comes back to its own proxy once that has rested. The runner's own address is the last link of every chain, so a scan still works when every proxy is down.
+- **LinkedIn hourly:** the search and report jobs share the proxies after the watchers', each job starting at a different one as far as there are enough.
+- **When a proxy is refused or cannot be reached** it rests, and the job moves to the next proxy at once, without waiting. It comes back to its own proxy once that has rested. On GitHub the runner's own address is the last link of every chain, so a scan still works when every proxy is down.
+- **On a computer of your own** it is the other way round: a proxy that is set is never passed over, so the computer's own address is not used. `LINKEDIN_DIRECT_FALLBACK=1` allows it.
 - **Career pages** use no proxy: they are read once for everyone, from the companies' own hiring systems, and are not refused.
 
 How many: one per candidate with the fast alert on is the least that helps; add one per candidate and city of the hourly search to give every job its own. With fewer proxies than watchers, the watchers share them and the hourly jobs keep using the runners' own addresses. Residential or mobile proxies work best; LinkedIn refuses many data-centre addresses, for the same reason it refuses GitHub's.
 
-The log is public, so a proxy is only ever named by its place in the list ("proxy 3"); its address, user name and password are never written. The older single-proxy secret `LINKEDIN_PROXY` still works when no list is set.
+The log is public, so a proxy is only ever named by its place in the list ("proxy 3"); its address, user name and password are never written. The older single-proxy secret `LINKEDIN_PROXY` still works when no list is set; on GitHub the runner's own address now stands behind it too.
+
+A password that holds `@`, `#`, `/` or `?` can be written as it is. An entry that cannot be read as a proxy is left out, and the log says how many were.
 
 ### The AI reader (optional, free)
 
@@ -154,7 +162,7 @@ Expect match percentages to move once it is on: a posting that asks for five too
 - **GitHub Actions is for the owner and a few friends.** GitHub's terms do not allow running a paid service on it, and a free account runs at most 20 jobs at once.
 - **Career pages have no practical limit on candidates; LinkedIn and the fast alert do.** The figures below are for candidates with those two switched on.
 - **About 10 to 12 candidates with all three alerts on.** Each fast alert holds one of the 20 job slots all day; each candidate's hourly work is about 18 minutes of jobs (a search per place at 2 to 7 minutes, a report, a career-site scan). At 12 candidates the hourly work finishes in about half an hour; at 16 it no longer fits in the hour and the runs queue up. With the fast alert off for most people the same account carries more, until LinkedIn starts refusing the searches. These figures are worked out from measured job times, not from a load test.
-- **Each candidate is a separate set of requests** to LinkedIn and to the career sites. The scans are polite (pauses, time limits, and an address that is refused is left to rest), but the load grows with every candidate.
+- **Each candidate is a separate set of requests** to LinkedIn and to the career sites. The scans are polite (pauses, time limits, and an address that is refused is asked less and less often), but the load grows with every candidate.
 - **A resume is not proof.** The page guesses years of experience from the resume's wording and dates and shows both; the saved figure is whatever is in the field.
 
 ## Career sites read
@@ -175,6 +183,7 @@ python tests/test_experience.py        # the years-of-experience reader
 python tests/test_pipeline.py          # report, mail and failure paths
 python tests/test_fast_alert.py
 python tests/test_linkedin_requests.py # proxy chains, time limits, the fast alert's searches (contacts only this machine)
+python tests/test_alert_delay.py       # how long an opening waits for its fast alert; --all prints the figures quoted above
 python tests/test_company_portals.py
 python tests/test_shared_scan.py       # the career scan for all candidates in one run
 python tests/test_brain.py             # the optional AI reader (no model is contacted)

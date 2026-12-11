@@ -289,12 +289,14 @@ options = [s["search_options"] for s in scans]
 check("each scan may search for a minute and fetch descriptions for half a minute, no longer",
       all(o["budget_seconds"] == m.FAST_SEARCH_BUDGET_SECONDS == 60 for o in options) and all(s["jd_budget_seconds"] == m.FAST_JD_BUDGET_SECONDS == 30 for s in scans))
 slowest_scan = m.FAST_SEARCH_BUDGET_SECONDS + m.FAST_JD_BUDGET_SECONDS + m.FAST_BRAIN_SECONDS
-check("an alert within five minutes: one interval to wait for the next scan, plus the slowest scan there can be",
+check("the limits add up to five minutes: one interval to wait for the next scan, plus the slowest scan there can be (timed in test_alert_delay.py)",
       "INTERVAL_MINUTES: '2'" in WORKFLOW and slowest_scan <= 120 and 2 * 60 + slowest_scan <= 5 * 60, str(slowest_scan))
 turns = [sorted(o["read_in_full"]) for o in options]
 check("every keyword is read in full once in five scans, and no scan carries more than its share of them",
       sorted(term for turn in turns[:5] for term in turn) == sorted(m.SEARCH_TERMS) and turns[5] == turns[0]
       and max(len(turn) for turn in turns) <= -(-len(m.SEARCH_TERMS) // m.FAST_FULL_SEARCH_EVERY), str(turns))
+check("no search ends before it has reached postings a quarter of an hour old",
+      all(o["look_back_hours"] == m.FAST_LOOK_BACK_MINUTES / 60 == 0.25 for o in options))
 check("a scan is told which cards the earlier scans dealt with", "990" in options[1]["known_ids"] and {"990", "991", "992"} <= options[3]["known_ids"]
       and options[0]["caught_up"] is options[6]["caught_up"], str(sorted(options[3]["known_ids"]))[-80:])
 check("... and to start with the keyword the scan before it did not reach", [o["first_term"] for o in options] == [0, 1, 2, 3, 4, 5, 6], str([o["first_term"] for o in options]))
@@ -318,6 +320,9 @@ clear()
 scans = run_watcher(8, took=[70.0, 70.0, 20.0], cut={0, 1})
 check("a scan whose search ran out of time is followed by the next at once; the two-minute beat returns after it",
       [s["at"] for s in scans] == [0.0, 70.0, 140.0, 260.0, 380.0], str([s["at"] for s in scans]))
+scans = run_watcher(4, took=[5.0, 20.0], cut={0})
+check("... but never sooner than half a minute after it began, so that scans cannot follow each other without a pause",
+      [s["at"] for s in scans] == [0.0, m.FAST_HURRY_GAP_SECONDS, 150.0] and m.FAST_HURRY_GAP_SECONDS == 30, str([s["at"] for s in scans]))
 
 clear()
 refused = {"pages": 1, "failed": 1, "next_term": 0}

@@ -5,9 +5,11 @@ name: Fast Alert
 # candidate's roles, at the candidate's skill match or more, and asks for experience that includes the
 # candidate's years.
 #
-# From the moment LinkedIn's search shows an opening, its alert goes out within 5 minutes: at most
-# one interval until the next scan asks, plus the scan itself, which the script keeps to about two
-# minutes at its slowest (FAST_SEARCH_BUDGET_SECONDS and its neighbours in job_match_runner.py).
+# From the moment LinkedIn's search shows an opening, its alert goes out within 5 minutes, as long
+# as LinkedIn answers the watcher: at most one interval until the next scan asks, plus the scan
+# itself, which the script keeps to about two minutes at its slowest (FAST_SEARCH_BUDGET_SECONDS and
+# its neighbours in job_match_runner.py). What can make it later: "How fast the fast alert is" in
+# the README.
 #
 # Proxies are optional. With the secret LINKEDIN_PROXIES (one proxy per line) every watcher starts at
 # a proxy of its own and moves down the list when LinkedIn refuses one; without it the watcher asks
