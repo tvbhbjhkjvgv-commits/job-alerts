@@ -1,0 +1,38 @@
+name: LinkedIn Pages
+
+# A measurement, not a scan: with at most 14 requests it prints what LinkedIn's result pages look
+# like to the fast alert (how many cards a page holds, in what order of age, how a list ends).
+# It reads no candidate and sends nothing. It runs when the measurement itself is changed, or by
+# hand: Actions -> LinkedIn Pages -> Run workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - tools/linkedin_pages.py
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Measure
+        run: python tools/linkedin_pages.py
