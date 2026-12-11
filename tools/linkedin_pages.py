@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Measure what LinkedIn's result pages look like to the fast alert: a dozen requests, no more.
+"""Measure what LinkedIn's result lists look like to the fast alert: a few dozen requests, no more.
 
-The fast alert reads the newest page of a search and stops there when nothing on it is new. That
-only works when the pages are what the script takes them for, so this prints, for two searches:
+The fast alert asks each search for the postings of the last half hour and reads that short list
+in full. That only works when the short list is what the script takes it for, so this reads, for
+two searches, the list of the last hour, of the last half hour and of the last quarter of an hour,
+and prints:
 
-  1. how many cards a page holds, and how the list ends (a short page? an empty one?);
-  2. the age of every card in the order LinkedIn gives them - is "newest first" really kept?
-  3. whether the same page, asked for again a little later, shows the same cards;
-  4. what the Easy Apply query returns.
+  1. how many cards a page holds, and how a list ends (is a page with fewer than ten cards the
+     last one?);
+  2. the age of every card, in the order LinkedIn gives them;
+  3. whether the young postings of the long list are all in the short one, and how old the oldest
+     card of the short list is;
+  4. whether the same list, asked for again a little later, holds the same cards;
+  5. whether asking for the newest first (sortBy=DD) changes which cards are returned;
+  6. what the Easy Apply query returns.
 
 It reads no candidate, sends nothing, and prints no title or company: only counts, ages in minutes
-and the last four digits of posting numbers. It stops at the second refusal.
+and the last five digits of posting numbers. It asks slowly, and stops at the eighth refusal.
 
     python tools/linkedin_pages.py
 """
@@ -24,38 +30,46 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import job_match_runner as core  # noqa: E402
 
-SEARCHES = [("Python Developer", "Hyderabad"), ("Software Engineer", "Bengaluru")]
-MAX_REQUESTS = 14
-PAUSE = 7.0
-WAIT_AFTER_REFUSAL = 50.0
+FIRST = ("Python Developer", "Hyderabad")
+SECOND = ("Software Engineer", "Bengaluru")
+MAX_REQUESTS = 44
+MAX_REFUSALS = 8
+PAUSE = 20.0
+WAIT_AFTER_REFUSAL = 45.0
+MAX_PAGES = 6
+PAGE_SIZE = 10
 
 made = 0
 refusals = 0
+began = time.monotonic()
 
 
-def page(term: str, city: str, start: int, easy: bool = False):
-    """One result page as the fast alert asks for it: (status, [(job id, age in hours or None, label)])."""
+def page(term: str, city: str, window: str, start: int, easy: bool = False, newest: bool = True):
+    """One result page: (status, [(job id, age in hours or None, label)])."""
     global made, refusals
-    if made >= MAX_REQUESTS or refusals > 1:
-        return 0, []
-    url = core._search_url(term, city, "r3600", easy, start, True)
-    for _ in range(2):
+    url = core._search_url(term, city, window, easy, start)
+    if newest:
+        url = url.replace("&start=", "&sortBy=DD&start=")
+    response = None
+    for _ in range(3):
+        if made >= MAX_REQUESTS or refusals >= MAX_REFUSALS:
+            return 0, []
         made += 1
         try:
             response = core.requests.get(url, headers=core._get_browser_headers(), timeout=25)
         except core.requests.RequestException as exc:
             print(f"      request failed: {type(exc).__name__}")
+            time.sleep(PAUSE)
             return -1, []
         time.sleep(PAUSE)
         if response.status_code not in (429, 999, 403):
             break
         refusals += 1
-        print(f"      refused (HTTP {response.status_code}) at request {made}; Retry-After: {response.headers.get('Retry-After', 'not given')}")
-        if refusals > 1 or made >= MAX_REQUESTS:
-            return response.status_code, []
+        print(f"      refused (HTTP {response.status_code}) at request {made}, {time.monotonic() - began:.0f}s in; "
+              f"Retry-After: {response.headers.get('Retry-After', 'not given')}")
         time.sleep(WAIT_AFTER_REFUSAL)
-    if response.status_code != 200:
-        return response.status_code, []
+    if response is None or response.status_code != 200:
+        return (response.status_code if response is not None else 0), []
     cards = []
     items = core.BeautifulSoup(response.text, "html.parser").find_all("li") if response.text.strip() else []
     for item in items:
@@ -73,54 +87,92 @@ def minutes(age) -> str:
     return "?" if age is None else str(round(age * 60))
 
 
-def show(name: str, status: int, cards, before=None) -> None:
-    ages = [age for _, age, _ in cards]
-    known = [age for age in ages if age is not None]
-    steps_back = [round((earlier - later) * 60) for earlier, later in zip(known, known[1:]) if later < earlier]
-    print(f"   {name}: HTTP {status}, {len(cards)} card(s); ages in minutes, in LinkedIn's order: [{' '.join(minutes(a) for a in ages)}]")
-    if cards:
-        print(f"      taken as newest-first by the script: {'yes' if core._newest_first(ages) else 'NO'}; "
-              f"cards standing above an older one by more than a minute: {sum(1 for s in steps_back if s > 1)} "
-              f"(largest step back: {max(steps_back, default=0)} min); age not read: {len(ages) - len(known)}")
-        odd = sorted({label for _, age, label in cards if age is None})
-        if odd:
-            print(f"      labels the script could not read: {odd[:4]}")
-        print(f"      numbers end in: {' '.join(job_id[-4:] for job_id, _, _ in cards)}")
-    if before is not None:
-        now_ids, then_ids = [c[0] for c in cards], [c[0] for c in before]
-        print(f"      against the same page asked earlier: {len(set(now_ids) & set(then_ids))} of {len(then_ids)} cards are there again, "
-              f"{len(set(now_ids) - set(then_ids))} new, same order of the shared ones: "
-              f"{'yes' if [i for i in now_ids if i in then_ids] == [i for i in then_ids if i in now_ids] else 'NO'}")
+def whole_list(name: str, term: str, city: str, window: str, easy: bool = False, newest: bool = True,
+               pages: int = MAX_PAGES):
+    """Every page of one list. Returns {job id: age in hours}, or None when it could not be read to its end."""
+    print(f"-- {name}: f_TPR={window}{', Easy Apply only' if easy else ''}{'' if newest else ', without sortBy=DD'}")
+    found = {}
+    start = 0
+    short_page_seen = False
+    complete = False
+    for _ in range(pages):
+        status, cards = page(term, city, window, start, easy, newest)
+        ages = [age for _, age, _ in cards]
+        again = sum(1 for job_id, _, _ in cards if job_id in found)
+        print(f"   start={start}: HTTP {status}, {len(cards)} card(s); minutes old, in LinkedIn's order: [{' '.join(minutes(a) for a in ages)}]")
+        if cards:
+            print(f"      numbers end in: {' '.join(job_id[-5:] for job_id, _, _ in cards)}"
+                  + (f"; {again} of them were on an earlier page" if again else ""))
+            odd = sorted({label for _, age, label in cards if age is None})
+            if odd:
+                print(f"      labels the script could not read: {odd[:4]}")
+        if status != 200:
+            break
+        if short_page_seen:
+            print(f"      the page before held fewer than {PAGE_SIZE} cards; this one holds {len(cards)}: "
+                  f"{'a short page was the last one' if not cards else 'A SHORT PAGE WAS NOT THE LAST ONE'}")
+        for job_id, age, _ in cards:
+            if job_id:
+                found.setdefault(job_id, age)
+        if not cards:
+            complete = True
+            break
+        short_page_seen = len(cards) < PAGE_SIZE
+        start += max(len(cards), PAGE_SIZE)
+    known = [age for age in found.values() if age is not None]
+    span = f"youngest {minutes(min(known))} min, oldest {minutes(max(known))} min" if known else "no ages"
+    print(f"   => {len(found)} posting(s), {span}; read to its end: {'yes' if complete else 'NO'}")
+    return found if complete else None
+
+
+def compare(long_name: str, long_list, short_name: str, short_list, young_minutes: float) -> None:
+    """Are the young postings of the long list all in the short one?"""
+    if long_list is None or short_list is None:
+        print(f"   {short_name} against {long_name}: not compared, one of them was not read to its end")
+        return
+    young = {job_id for job_id, age in long_list.items() if age is not None and age * 60 < young_minutes}
+    missing = young - set(short_list)
+    extra = set(short_list) - set(long_list)
+    print(f"   {short_name} against {long_name}: of {len(young)} posting(s) under {young_minutes:g} min old in {long_name}, "
+          f"{len(young) - len(missing)} are in {short_name}, {len(missing)} are MISSING"
+          + (f" (minutes old: {' '.join(minutes(long_list[j]) for j in sorted(missing, key=lambda j: long_list[j]))})" if missing else ""))
+    print(f"      in {short_name} but not in {long_name}: {len(extra)}"
+          + (f" (minutes old: {' '.join(minutes(short_list[j]) for j in extra)})" if extra else ""))
+
+
+def same(first_name: str, first, second_name: str, second) -> None:
+    if first is None or second is None:
+        print(f"   {first_name} against {second_name}: not compared, one of them was not read to its end")
+        return
+    print(f"   {first_name} against {second_name}: {len(set(first) & set(second))} posting(s) in both, "
+          f"{len(set(first) - set(second))} only in {first_name}, {len(set(second) - set(first))} only in {second_name}")
 
 
 def main() -> int:
-    print(f"LinkedIn pages: at most {MAX_REQUESTS} requests, {PAUSE:g}s apart, last hour, newest first (sortBy=DD).")
-    first_pages = {}
-    for term, city in SEARCHES:
-        print(f"== {term} / {city}")
-        seen = set()
-        start = 0
-        for number in range(4):
-            status, cards = page(term, city, start)
-            if number == 0:
-                first_pages[(term, city)] = cards
-            repeats = sum(1 for job_id, _, _ in cards if job_id in seen)
-            show(f"page at start={start}", status, cards)
-            if repeats:
-                print(f"      {repeats} of these cards were on an earlier page")
-            seen.update(job_id for job_id, _, _ in cards)
-            if status != 200 or not cards:
-                break
-            start += max(len(cards), 10)
-    for term, city in SEARCHES:
-        print(f"== again, a little later: {term} / {city}")
-        status, cards = page(term, city, 0)
-        show("page at start=0", status, cards, first_pages.get((term, city)))
-    term, city = SEARCHES[0]
-    print(f"== Easy Apply only: {term} / {city}")
-    status, cards = page(term, city, 0, easy=True)
-    show("page at start=0", status, cards)
-    print(f"Requests made: {made}. Refusals: {refusals}.")
+    print(f"LinkedIn lists: at most {MAX_REQUESTS} requests, {PAUSE:g}s apart.")
+    term, city = FIRST
+    print(f"== {term} / {city}")
+    hour = whole_list("the hour", term, city, "r3600")
+    half = whole_list("the half hour", term, city, "r1800")
+    quarter = whole_list("the quarter", term, city, "r900")
+    half_again = whole_list("the half hour again", term, city, "r1800")
+    half_plain = whole_list("the half hour, LinkedIn's own order", term, city, "r1800", newest=False)
+    whole_list("the half hour, Easy Apply", term, city, "r1800", easy=True, pages=2)
+    compare("the hour", hour, "the half hour", half, 20)
+    compare("the hour", hour, "the half hour", half, 28)
+    compare("the half hour", half, "the quarter", quarter, 10)
+    same("the half hour", half, "the half hour again", half_again)
+    same("the half hour", half, "LinkedIn's own order", half_plain)
+
+    term, city = SECOND
+    print(f"== {term} / {city}")
+    hour = whole_list("the hour", term, city, "r3600")
+    half = whole_list("the half hour", term, city, "r1800")
+    quarter = whole_list("the quarter", term, city, "r900")
+    compare("the hour", hour, "the half hour", half, 20)
+    compare("the hour", hour, "the half hour", half, 28)
+    compare("the half hour", half, "the quarter", quarter, 10)
+    print(f"Requests made: {made}. Refusals: {refusals}. Seconds: {time.monotonic() - began:.0f}.")
     return 0
 
 
