@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure whether LinkedIn answers a repeated search from a stored copy: a few dozen requests, no more.
+"""Measure how LinkedIn's kept copies of a search are told apart: a few dozen requests, no more.
 
 The fast alert asks each search for the postings of the last half hour and reads that list to its
 end. Its log of 11 December 2026 showed that LinkedIn keeps the list it computed for a question
@@ -8,13 +8,16 @@ time: cards 40 minutes old in a list of "the last 30 minutes", and once the very
 machine had been given 48 minutes earlier. A watcher that asks the same question every two
 minutes then mostly reads an old copy, and a new posting is not in it.
 
-This measures whether a question nobody has asked before is answered afresh. For two searches
-that the watchers ask all day it reads, a few seconds apart:
+A question nobody has asked before is answered afresh. This measures what makes a question a new
+one for LinkedIn. For two searches that the watchers have asked all day it reads, a few seconds
+apart, the old question (f_TPR=r1800) and the same search changed in one way at a time:
 
-  1. the watchers' own question (f_TPR=r1800);
-  2. the same search with a number of seconds that has not been asked for (r1800 plus a few);
-  3. both once more, and a second new number;
-  4. the list of about a quarter of an hour and of about ten minutes, with new numbers too.
+  1. one second more (r1801);
+  2. a number of seconds further off;
+  3. the old number of seconds with the extra parameters LinkedIn's own pages send along
+     (position, pageNum), and with a parameter LinkedIn does not know;
+  4. the keyword in small letters;
+  5. the number of seconds an earlier run of this measurement asked for.
 
 and prints, for each list: how many cards, how old they are, how many are older than the time
 asked for (those can only come from a copy), and which postings two lists share.
@@ -41,6 +44,9 @@ MAX_REFUSALS = 8
 PAUSE = 15.0
 WAIT_AFTER_REFUSAL = 40.0
 PAGE_SIZE = 10
+# What the run before this one asked for (Software Engineer / Hyderabad, 19:28 UTC on 11 December 2026):
+# is the list it was given then still handed out?
+EARLIER_NUMBER = 2116
 # What an answer says about where it came from. Names only that carry no secret.
 HEADERS_SHOWN = ("age", "cache-control", "expires", "x-cache", "via", "x-li-pop", "x-li-fabric", "x-li-proto")
 
@@ -50,10 +56,10 @@ began = time.monotonic()
 headers_printed = 0
 
 
-def page(term: str, city: str, window: str, start: int):
+def page(term: str, city: str, window: str, start: int, extra: str = ""):
     """One result page, asked as the fast alert asks: (status, [(job id, age in hours or None)])."""
     global made, refusals, headers_printed
-    url = core._search_url(term, city, window, False, start, True)
+    url = core._search_url(term, city, window, False, start, True) + extra
     response = None
     for _ in range(3):
         if made >= MAX_REQUESTS or refusals >= MAX_REFUSALS:
@@ -91,15 +97,15 @@ def minutes(age) -> str:
     return "?" if age is None else str(round(age * 60))
 
 
-def whole_list(name: str, term: str, city: str, seconds: int, pages: int = 4):
+def whole_list(name: str, term: str, city: str, seconds: int, extra: str = "", pages: int = 4):
     """Every page of one list. Returns {job id: age in hours}, or None when it could not be read to its end."""
     asked_at = time.monotonic() - began
-    print(f"-- {name}: f_TPR=r{seconds}, asked {asked_at:.0f}s in")
+    print(f"-- {name}: f_TPR=r{seconds}{' with ' + extra if extra else ''}, asked {asked_at:.0f}s in")
     found = {}
     start = 0
     complete = False
     for _ in range(pages):
-        status, cards = page(term, city, f"r{seconds}", start)
+        status, cards = page(term, city, f"r{seconds}", start, extra)
         if status != 200:
             print(f"   start={start}: HTTP {status}")
             break
@@ -133,26 +139,30 @@ def against(first_name: str, first, second_name: str, second) -> None:
 
 
 def main() -> int:
-    # Numbers of seconds that no earlier run of this measurement has asked for: they follow the clock.
+    # Values that no earlier run of this measurement has asked for: they follow the clock.
     turn = int(time.time() // 60) % 400
-    print(f"LinkedIn lists: at most {MAX_REQUESTS} requests, {PAUSE:g}s apart. New numbers of seconds from {1800 + 31 + turn}.")
-    for number, (term, city) in enumerate((FIRST, SECOND)):
-        new = 1800 + 31 + turn + 50 * number
-        print(f"== {term} / {city}")
-        usual = whole_list("the watchers' own question", term, city, 1800)
-        fresh = whole_list("a number of seconds not asked for before", term, city, new)
-        usual_again = whole_list("the watchers' own question again", term, city, 1800)
-        fresh_two = whole_list("a second new number", term, city, new + 7)
-        against("the watchers' question", usual, "the new number", fresh)
-        against("the watchers' question", usual, "the same again", usual_again)
-        against("the new number", fresh, "the second new number", fresh_two)
-        if number == 0:
-            quarter = whole_list("about a quarter of an hour, a new number", term, city, 900 + 31 + turn % 60)
-            ten = whole_list("about ten minutes, a new number", term, city, 600 + 31 + turn % 60)
-            fresh_again = whole_list("the first new number again", term, city, new)
-            against("the second new number", fresh_two, "the quarter", quarter)
-            against("the second new number", fresh_two, "the ten minutes", ten)
-            against("the new number", fresh, "the same again", fresh_again)
+    print(f"LinkedIn lists: at most {MAX_REQUESTS} requests, {PAUSE:g}s apart. This run's own number: {turn}.")
+    term, city = FIRST
+    print(f"== {term} / {city}")
+    one_more = whole_list("one second more than the old question", term, city, 1801)
+    unknown = whole_list("the old number, with a parameter LinkedIn does not know", term, city, 1800, f"&asked={turn}{int(time.time()) % 100000}")
+    old = whole_list("the old question", term, city, 1800)
+    new = whole_list("a number of seconds further off", term, city, 1800 + 61 + turn)
+    site = whole_list("the old number, with LinkedIn's own extra parameters", term, city, 1800, f"&position={1 + turn}&pageNum=0")
+    small = whole_list("the old number, the keyword in small letters", term.lower(), city, 1800)
+    earlier = whole_list("the number the run before this one asked for, at 19:28 UTC", term, city, EARLIER_NUMBER)
+    for name, found in (("one second more", one_more), ("the unknown parameter", unknown), ("the extra parameters", site),
+                        ("small letters", small), ("the earlier number", earlier)):
+        against(name, found, "the old question", old)
+        against(name, found, "the number further off", new)
+    term, city = SECOND
+    print(f"== {term} / {city}")
+    one_more = whole_list("one second more than the old question", term, city, 1801)
+    old = whole_list("the old question", term, city, 1800)
+    new = whole_list("a number of seconds further off", term, city, 1800 + 111 + turn)
+    against("one second more", one_more, "the old question", old)
+    against("one second more", one_more, "the number further off", new)
+    against("the old question", old, "the number further off", new)
     print(f"Requests made: {made}. Refusals: {refusals}. Seconds: {time.monotonic() - began:.0f}.")
     return 0
 
