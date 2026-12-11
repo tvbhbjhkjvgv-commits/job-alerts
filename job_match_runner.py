@@ -735,6 +735,301 @@ def _description_sentences(description: str) -> List[Tuple[str, str]]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# "Any one of ..." lists
+# ---------------------------------------------------------------------------
+# "Proficiency in any one of Python / C / JS / Node / C# / Ruby / Rust / CPP / Go" asks for one of the
+# nine, not for all of them. When the candidate has one of them the line is met: what they have counts
+# as matched, the rest of the list is not counted as missing, and the list is not read as another stack.
+# A list is a choice only when the posting says so in words: before the list ("any one of", "one of",
+# "at least one", "either", "one or more", "any programming language"), after it ("Python / Java (any
+# one)"), or in a heading with the list on the lines below it ("At least one of the following:").
+
+_ANY_ONE_RE = re.compile(
+    r"\b(?:"
+    r"at\s*least\s+(?:any\s+)?(?:one|1)(?:\s+(?:of|among(?:st)?|from))?"
+    r"|(?:any\s*one|any\s+1|one|any|either)\s+(?:or\s+more\s+)?(?:of|among(?:st)?|from)"
+    r"|(?:one|1)\s+or\s+more(?:\s+(?:of|among(?:st)?|from))?"
+    r"|any\s+(?:one|1)"
+    r"|either"
+    r"|any(?:\s+(?!(?:of|other|with|in|on|for|to|and|or|is|are|the|a|an|experience|knowledge|exposure|relevant|prior|previous)\b)[\w+#.-]+){0,3}?"
+    r"\s+(?:languages?|frameworks?|platforms?|clouds?|providers?|databases?|dbs?|rdbms|librar(?:y|ies)|stacks?|technolog(?:y|ies)|tools?)"
+    r")\b",
+    re.I,
+)
+# The same, said after the list and closing it: "Python / Java / Go (any one)", "Python, Java - any one is fine."
+_ANY_ONE_AFTER_RE = re.compile(
+    r"[\s(\[\-–—:,;.]{0,6}"
+    r"(?:any\s*one|any\s+1|either\s+one|at\s*least\s+(?:one|1)|(?:one|1)\s+or\s+more|(?:any|one|either)\s+of\s+(?:these|them|the\s+above))\b"
+    r"(?:\s+(?:is|are|of|these|them|the|above|languages?|skills?|will|would|do|fine|enough|sufficient|ok|okay|mandatory|required|must|needed|works|a))*"
+    r"\s*(?:[)\].,;!]|$)",
+    re.I,
+)
+# Spellings used inside such a list that the skill patterns do not read on their own.
+_CHOICE_ALIASES: Dict[str, str] = {
+    "javascript": r"(?<![\w.+#-])(?<!node )(?<!react )(?<!vue )(?<!next )(?<!nest )(?<!express )js(?![\w+#])",
+    "typescript": r"(?<![\w.+#-])ts(?![\w+#])",
+    "c++": r"(?<![\w+#])cpp(?![\w+#])",
+    "golang": r"(?<![\w+#.-])go(?![\w+#-])",
+    "c#": r"\bc[\s-]?sharp\b",
+    ".net": r"\bdot\s+net\b",
+    "react": r"\breact[\s.-]?js\b",
+    "node.js": r"\bnode[\s.-]?js\b",
+    "vue": r"\bvue[\s.-]?js\b",
+    "angular": r"\bangular[\s.-]?js\b",
+    "mongodb": r"\bmongo\b",
+}
+# What separates the items of a list, and what may stand beside an item without being one.
+_CHOICE_SEP_RE = re.compile(r"[,/|()\[\]:&•·]|\bor\b|\band\b", re.I)
+_CHOICE_FILLER_RE = re.compile(r"\b(?:e\.?g|i\.?e|etc|like|such\s+as|including|similar|equivalent|others?|the)\b\.?|(?<![\w.])\d[\w.]*\+?(?!\w)", re.I)
+_CHOICE_STRIP = " \t.*\"'-–—‘’“”"
+_CHOICE_WORD_RE = re.compile(r"[A-Za-z][\w+#.]{0,19}")
+_CHOICE_BULLET_RE = re.compile(r"^\s*(?:[•·▪■●○*>\-–—]+|\d{1,2}[.)])\s*")
+_CHOICE_TAIL_RE = re.compile(
+    r"\s*(?:[,/|&]|\bor\b|\band\b)\s*(?:(?:any\s+)?others?\s+)?([A-Za-z][\w+#.]{0,19})(?=\s*(?:[,/|&)\]]|\bor\b|\band\b|$))", re.I
+)
+_CHOICE_TAIL_STOP = frozenset({"etc", "similar", "equivalent", "other", "others", "more", "so", "on", "any", "both", "all", "above", "the", "a", "an", "e.g", "eg", "i.e", "ie"})
+_CHOICE_MAX_LINES = 15
+# Words that may stand between "any one of" and its list: "any one of the following programming languages: ...".
+# Anything else there ("one of the leading providers of ...") means the sentence is not offering a choice.
+_CHOICE_LEAD_WORDS = frozenset("""
+    of the following below these those them listed mentioned given above
+    a an any or more one such as like e.g eg i.e ie including include includes namely viz is are be in with from among amongst on using
+    required mandatory must needed experience expertise proficiency proficient knowledge hands-on strong good solid working
+    programming scripting coding markup query language languages framework frameworks technology technologies tool tools skill skills
+    stack stacks platform platforms cloud clouds provider providers service services database databases db dbs rdbms nosql store stores
+    library libraries area areas system systems engine engines broker brokers queue queues
+    modern major popular mainstream common relevant core key main primary tech technical
+    backend back-end back end frontend front-end front server-side server side web ui mobile api
+    high-level high level object-oriented object oriented oop oops general-purpose general purpose functional compiled relational public
+    devops testing test automation bi reporting visualization visualisation messaging streaming orchestration container containerization
+    vector ai genai agent agentic version control monitoring logging observability build unit orm mvc data
+""".split())
+_EITHER_LEAD_WORDS = frozenset({"of", "in", "with", "the", "a", "an", "using"})
+
+
+def _skill_items(text: str) -> List[Tuple[int, int, Set[str]]]:
+    """Every skill named in a text as (start, end, skills), left to right. Names that overlap are one item."""
+    found: List[Tuple[int, int, str]] = []
+    for skill, patterns in SKILL_PATTERNS.items():
+        for pattern in patterns:
+            found.extend((match.start(), match.end(), skill) for match in re.finditer(pattern, text, re.I))
+    for skill, pattern in _CHOICE_ALIASES.items():
+        found.extend((match.start(), match.end(), skill) for match in re.finditer(pattern, text, re.I))
+    items: List[Tuple[int, int, Set[str]]] = []
+    for start, end, skill in sorted(found):
+        if end <= start:
+            continue
+        if items and start < items[-1][1]:
+            items[-1] = (items[-1][0], max(items[-1][1], end), items[-1][2] | {skill})
+        else:
+            items.append((start, end, {skill}))
+    # "SQL Server" is that engine, not plain SQL as well (as in canonical_skill_hits).
+    return [(start, end, skills - {"sql"} if skills & set(SQL_ENGINES) else skills) for start, end, skills in items]
+
+
+def _choice_chunk(text: str) -> str | None:
+    """What stands between two separators of a list: "" for nothing, the word for one item no pattern reads ("Perl"), None for prose."""
+    rest = _CHOICE_FILLER_RE.sub(" ", text).strip(_CHOICE_STRIP)
+    if not rest:
+        return ""
+    return rest.lower() if _CHOICE_WORD_RE.fullmatch(rest) else None
+
+
+def _choice_gap(text: str) -> List[str] | None:
+    """The unread items between two skills of one list, or None when the text between them does not continue a list.
+
+    "Python, Perl, Java" -> ["perl"].  "Python and strong SQL" -> None: "strong" is prose, so SQL is not part of the choice.
+    """
+    chunks = _CHOICE_SEP_RE.split(text)
+    if len(chunks) == 1:
+        return [] if _choice_chunk(text) == "" else None
+    words = [_choice_chunk(chunk) for chunk in chunks]
+    if words[0] != "" or words[-1] != "" or None in words:
+        return None
+    return [word for word in words if word]
+
+
+def _choice_runs(text: str, items: Sequence[Tuple[int, int, Set[str]]]) -> List[List[Any]]:
+    """Group the skills named in a text into lists: [first item, last item, unread items between them]."""
+    runs: List[List[Any]] = []
+    for number, (start, _, _) in enumerate(items):
+        between = _choice_gap(text[items[number - 1][1]:start]) if number else None
+        if between is None:
+            runs.append([number, number, []])
+        else:
+            runs[-1][1] = number
+            runs[-1][2] = runs[-1][2] + between
+    return runs
+
+
+def _choice_tail(text: str) -> Tuple[int, List[str]]:
+    """Unread items that close a list ("..., Perl or Haskell"): how far into the text they reach, and the items."""
+    reach, words = 0, []
+    while True:
+        match = _CHOICE_TAIL_RE.match(text, reach)
+        word = match.group(1).rstrip(".").lower() if match else ""
+        if not word or word in _CHOICE_TAIL_STOP:
+            return reach, words
+        words.append(word)
+        reach = match.end()
+
+
+def _choice_lead(text: str, tight: bool = False) -> List[str] | None:
+    """The unread items between "any one of" and the first skill of its list, or None when what stands there does not open a list."""
+    if len(text) > (14 if tight else 90):
+        return None
+    allowed = _EITHER_LEAD_WORDS if tight else _CHOICE_LEAD_WORDS
+    chunks = _CHOICE_SEP_RE.split(text)
+    words: List[str] = []
+    for position, chunk in enumerate(chunks):
+        tokens = [token for token in (raw.strip(_CHOICE_STRIP + ",!?").lower() for raw in chunk.split()) if token]
+        last = position == len(chunks) - 1
+        if position == 0:
+            while tokens and tokens[0] in allowed:
+                tokens.pop(0)
+        elif all(token in allowed for token in tokens):
+            tokens = []
+        if not tokens:
+            continue
+        # One word no pattern reads, standing between separators, is an item of the list: "any one of C, Python".
+        if last or tight or len(tokens) != 1 or not _CHOICE_WORD_RE.fullmatch(tokens[0]):
+            return None
+        words.append(tokens[0])
+    return words
+
+
+def _written(text: str, items: Sequence[Tuple[int, int, Set[str]]]) -> Set[str]:
+    """The skills of a list as the posting spells them ("cpp", "js", "node"), lower-case."""
+    return {text[start:end].lower() for start, end, _ in items}
+
+
+def _choice_line(text: str) -> Tuple[Set[str], List[str], int, bool, Set[str]] | None:
+    """A line that is nothing but items of a list ("- Python", "Java / Kotlin", "Perl").
+
+    Returns its skills, its other items, how many items it has, whether it opens with a bullet mark,
+    and its skills as the posting spells them.
+    """
+    bulleted = bool(_CHOICE_BULLET_RE.match(text))
+    body = _CHOICE_BULLET_RE.sub("", text).strip()
+    if not body or len(body) > 60:
+        return None
+    items = _skill_items(body)
+    if not items:
+        word = _choice_chunk(body)
+        return (set(), [word], 1, bulleted, set()) if word else None
+    runs = _choice_runs(body, items)
+    before = _choice_gap("," + body[:items[0][0]])
+    if len(runs) != 1 or before is None:
+        return None
+    reach, after = _choice_tail(body[items[-1][1]:])
+    if body[items[-1][1] + reach:].strip(_CHOICE_STRIP + ",;:)]"):
+        return None
+    words = before + runs[0][2] + after
+    return set().union(*(skills for _, _, skills in items)), words, len(items) + len(words), bulleted, _written(body, items)
+
+
+def skill_choices(sentences: Sequence[str]) -> List[Dict[str, Any]]:
+    """The "any one of ..." lists in a posting's sentences.
+
+    Each list is {"skills": the skills it offers, "words": its other items as the posting writes them ("perl"),
+    "written": its skills as the posting spells them ("cpp"), "have": the offered skills the candidate has,
+    "spans": [(sentence number, start, end)] where the list stands}.
+    """
+    choices: List[Dict[str, Any]] = []
+
+    def add(skills: Set[str], words: Set[str], written: Set[str], spans: List[Tuple[int, int, int]]) -> None:
+        choices.append({"skills": skills, "words": words - skills, "written": written, "have": skills & CANDIDATE_SKILLS, "spans": spans})
+
+    number = 0
+    while number < len(sentences):
+        here, sentence = number, sentences[number]
+        number += 1
+        triggers = list(_ANY_ONE_RE.finditer(sentence))
+        if not triggers and "anyone" not in sentence.lower():
+            continue
+        items = _skill_items(sentence)
+        runs = _choice_runs(sentence, items)
+        ends = []  # where each list ends, its unread closing items included
+        for _, last, _ in runs:
+            reach, tail = _choice_tail(sentence[items[last][1]:])
+            ends.append((items[last][1] + reach, tail))
+        picked: Dict[int, Tuple[int, int, List[str]]] = {}  # list -> (start, end, unread items before it)
+        closers: List[Tuple[int, int]] = []
+        for run, (first, _, _) in enumerate(runs):  # said after the list
+            closing = _ANY_ONE_AFTER_RE.match(sentence, ends[run][0])
+            if closing:
+                picked[run] = (items[first][0], closing.end(), [])
+                closers.append(closing.span())
+        for trigger in triggers:  # said before the list
+            if any(start < trigger.end() and trigger.start() < end for start, end in closers):
+                continue
+            following = next((n for n, item in enumerate(items) if item[0] >= trigger.end()), None)
+            run = next((n for n, (first, _, _) in enumerate(runs) if first == following), None)
+            if run is None or run in picked:
+                continue
+            lead = _choice_lead(sentence[trigger.end():items[following][0]], tight=trigger.group(0).lower() == "either")
+            if lead is not None:
+                picked[run] = (trigger.end(), ends[run][0], lead)
+        found = False
+        for run, (start, end, lead) in sorted(picked.items()):
+            first, last, between = runs[run]
+            words = set(between) | set(ends[run][1]) | set(lead)
+            if (last - first + 1) + len(words) < 2:
+                continue  # one name is not a choice
+            add(set().union(*(items[n][2] for n in range(first, last + 1))), words, _written(sentence, items[first:last + 1]), [(here, start, end)])
+            found = True
+        if found or not triggers:
+            continue
+        # A heading that says it, with the list on the lines below: "At least one of the following:" / "- Python" / "- Java".
+        trigger = triggers[-1]
+        rest = sentence[trigger.end():].rstrip()
+        heading = rest.endswith((":", "-", "–", "—")) or bool(re.search(r"\b(?:following|below)\b", rest, re.I))
+        if not heading or any(item[0] >= trigger.end() for item in items) or _choice_lead(rest.rstrip(":-–—")) != []:
+            continue
+        skills: Set[str] = set()
+        words = set()
+        written: Set[str] = set()
+        spans = [(here, trigger.end(), len(sentence))]
+        count, ahead, opening = 0, number, None
+        while ahead < len(sentences) and ahead - number < _CHOICE_MAX_LINES:
+            line = _choice_line(sentences[ahead])
+            if line is None:
+                break
+            if opening is None:
+                opening = line
+            elif opening[2] > 2 or line[2] > 2 or line[3] != opening[3]:
+                # The list is either one line of several items or one item to a line, all written the same way:
+                # "REST APIs, SQL, Git and Docker" under "- Python" / "- Java" is the next requirement, not more of the list.
+                break
+            skills |= line[0]
+            words |= set(line[1])
+            written |= line[4]
+            count += line[2]
+            spans.append((ahead, 0, len(sentences[ahead])))
+            ahead += 1
+        if skills and count >= 2:
+            add(skills, words, written, spans)
+            number = ahead
+    return choices
+
+
+def _choice_spans(choices: Sequence[Dict[str, Any]]) -> Dict[int, List[Tuple[int, int]]]:
+    """Where the given lists stand, by sentence number."""
+    spans: Dict[int, List[Tuple[int, int]]] = {}
+    for choice in choices:
+        for number, start, end in choice["spans"]:
+            spans.setdefault(number, []).append((start, end))
+    return spans
+
+
+def _without_spans(sentence: str, spans: Sequence[Tuple[int, int]]) -> str:
+    """The sentence with the given stretches cut out of it."""
+    for start, end in sorted(spans, reverse=True):
+        sentence = f"{sentence[:start]}\n{sentence[end:]}"
+    return sentence
+
+
 def analyse_role_fit(job: Dict[str, Any]) -> Dict[str, Any]:
     """Read the description for the role-fit facts. Stored on the job as job['role_fit'].
 
@@ -742,11 +1037,15 @@ def analyse_role_fit(job: Dict[str, Any]) -> Dict[str, Any]:
     genai            : the posting mentions GenAI / LLM work
     required         : {language: sentences that ask for it with no Python in the same sentence}
     paired           : {language: sentences that ask for it together with Python ("Python and Java")}
-    alternative_only : languages that appear only as an alternative to Python or only as nice-to-have
+    alternative_only : languages that appear only as an alternative to Python, only as nice-to-have, or only in
+                       an "any one of ..." list the candidate has another skill from
     """
     title = str(job.get("title") or "")
     description = str(job.get("description") or "")
     company_words = set(re.findall(r"[a-z0-9]+", str(job.get("company") or "").lower()))
+    pairs = [(sentence, section) for sentence, section in _description_sentences(description) if section != "company"]
+    # "Any one of JS / Node / C# / Go" when the candidate has JavaScript: the line is met, and C# is not asked of them.
+    met_choices = _choice_spans([choice for choice in skill_choices([sentence for sentence, _ in pairs]) if choice["have"]])
     python_sentences = 0
     required: Dict[str, int] = {}
     paired: Dict[str, int] = {}
@@ -758,9 +1057,9 @@ def analyse_role_fit(job: Dict[str, Any]) -> Dict[str, Any]:
     app_development = False
     platform_sentences: Dict[str, int] = {}
     genai = bool(GENAI_RE.search(title))
-    for sentence, section in _description_sentences(description):
-        if section == "company":
-            continue
+    for number, (sentence, section) in enumerate(pairs):
+        # The sentence without the "any one of" lists the candidate meets.
+        outside = _without_spans(sentence, met_choices[number]) if number in met_choices else sentence
         has_python = bool(PYTHON_FAMILY_RE.search(sentence))
         if has_python:
             python_sentences += 1
@@ -776,7 +1075,7 @@ def analyse_role_fit(job: Dict[str, Any]) -> Dict[str, Any]:
             python_ecosystem.update(name for name, pattern in _PYTHON_ECOSYSTEM if pattern.search(sentence))
             if not explicit_choice:
                 for stack, terms in _ECOSYSTEMS.items():
-                    ecosystem[stack].update(name for name, pattern in terms if pattern.search(sentence))
+                    ecosystem[stack].update(name for name, pattern in terms if pattern.search(outside))
             infrastructure.update(name for name, pattern in _INFRASTRUCTURE_TERMS if pattern.search(sentence))
             data_engineering.update(name for name, pattern in _DATA_ENGINEERING_TERMS if pattern.search(sentence))
             app_development = app_development or bool(_APP_DEVELOPMENT_RE.search(sentence))
@@ -799,7 +1098,8 @@ def analyse_role_fit(job: Dict[str, Any]) -> Dict[str, Any]:
             or (len(languages_named) >= 3 and has_or and not skills_list)
         )
         for name in present:
-            if optional or alternative:
+            in_met_choice = number in met_choices and not OTHER_LANGUAGES[name][0].search(outside)
+            if optional or alternative or in_met_choice:
                 soft.add(name)
             elif _NOT_A_REQUIREMENT_RE.search(sentence):
                 continue
@@ -955,28 +1255,52 @@ def score_job(job: Dict[str, Any]) -> Dict[str, Any]:
     Skills found only in the company blurb are ignored, skills found only under nice-to-have count
     half, a language offered only as an alternative to Python is not counted as missing, and a
     posting naming fewer than MIN_SKILLS_FOR_FULL_SCORE skills is scored out of that number.
+
+    An "any one of ..." list the candidate has a skill from is met: what they have of it counts as
+    matched and the rest of the list is not counted as missing (job["any_one_of"] records it). A
+    list they have nothing from is scored as before, every skill in it missing.
     """
     title = str(job.get("title") or "")
     description = str(job.get("description") or "")
+    pairs = [
+        (sentence, section == "preferred" or bool(_OPTIONAL_SKILL_RE.search(sentence)))
+        for sentence, section in _description_sentences(description) if section != "company"
+    ]
+    choices = skill_choices([sentence for sentence, _ in pairs])
+    listed = _choice_spans(choices)
     required_text = [title]
     optional_text = []
-    for sentence, section in _description_sentences(description):
-        if section == "company":
-            continue
-        if section == "preferred" or _OPTIONAL_SKILL_RE.search(sentence):
-            optional_text.append(sentence)
-        else:
-            required_text.append(sentence)
+    for number, (sentence, optional) in enumerate(pairs):
+        # The lists are taken out here and counted below, each as a whole.
+        text = _without_spans(sentence, listed[number]) if number in listed else sentence
+        (optional_text if optional else required_text).append(text)
     required_skills = set(canonical_skill_hits("\n".join(required_text)))
-    optional_skills = set(canonical_skill_hits("\n".join(optional_text))) - required_skills
+    optional_skills = set(canonical_skill_hits("\n".join(optional_text)))
+    for choice in choices:
+        optional = pairs[choice["spans"][0][0]][1]
+        (optional_skills if optional else required_skills).update(choice["have"] or choice["skills"])
+    for found in (required_skills, optional_skills):
+        if found & set(SQL_ENGINES):
+            found.discard("sql")
+    optional_skills -= required_skills
+    # Kept away from the AI reader's additions: what a met list also offered and the posting asks for nowhere
+    # else (not asked of this candidate), and every list item as the posting spells it ("cpp" is C++, counted above).
+    spare: Set[str] = set()
+    any_one: List[Dict[str, List[str]]] = []
+    for choice in choices:
+        spare |= choice["written"]
+        if choice["have"]:
+            others = ((choice["skills"] - choice["have"]) | choice["words"]) - required_skills - optional_skills
+            spare |= others
+            any_one.append({"have": sorted(choice["have"]), "others": sorted(others)})
 
     alternative_skills: Set[str] = set()
     if PYTHON_RULES:  # "Python or Java": Java is then not a skill the candidate lacks
         fit = job.get("role_fit") or analyse_role_fit(job)
-        alternative_skills = {skill for name in fit["alternative_only"] for skill in OTHER_LANGUAGES[name][1]}
+        alternative_skills = {skill for name in fit["alternative_only"] for skill in OTHER_LANGUAGES[name][1]} - CANDIDATE_SKILLS
     required_skills -= alternative_skills
     optional_skills -= alternative_skills
-    _add_brain_skills(job, required_skills, optional_skills, alternative_skills)
+    _add_brain_skills(job, required_skills, optional_skills, alternative_skills | spare)
 
     weight = {skill: 1.0 for skill in required_skills}
     weight.update({skill: 0.5 for skill in optional_skills})
@@ -989,6 +1313,7 @@ def score_job(job: Dict[str, Any]) -> Dict[str, Any]:
     job["matched_skills"] = matched
     job["missing_skills"] = missing
     job["optional_skills"] = sorted(optional_skills)
+    job["any_one_of"] = any_one
     job["skill_match_pct"] = round(have / asked * 100) if skills else 0
     return job
 
@@ -2582,6 +2907,13 @@ def compact_table(jobs: Sequence[Dict[str, Any]]) -> str:
         have = _short_list(j.get("matched_skills", []), 8) or "none found"
         lacks = _short_list(j.get("missing_skills", []), 5)
         skills = f"<b>Have:</b> {html.escape(have)}" + (f'<br><span style="color:#666"><b>Missing:</b> {html.escape(lacks)}</span>' if lacks else "")
+        for choice in j.get("any_one_of") or []:
+            # The posting asked for any one of a list and the candidate has one: say so, and what was left out of "Missing".
+            others = _short_list(choice.get("others", []), 4)
+            skills += (
+                f'<br><span style="color:#137333"><b>Any one asked, you have:</b> {html.escape(_short_list(choice.get("have", []), 4))}</span>'
+                + (f'<span style="color:#666"> (not needed: {html.escape(others)})</span>' if others else "")
+            )
         vals = [
             f"<b>{int(j.get('skill_match_pct', 0))}%</b>",
             f"{linked}{easy}<br>{html.escape(str(j.get('company') or 'Unknown'))}",
@@ -2838,7 +3170,8 @@ def run_notes_html() -> str:
 
 SCORE_EXPLANATION = (
     "Skill score = skills you have ÷ skills the posting asks for. Nice-to-have skills count half, "
-    "a language offered only as an alternative to Python is not counted against you, and a posting "
+    "a language offered only as an alternative to Python is not counted against you, a list the posting "
+    "asks any one of is met by one skill you have (the others in it are not counted against you), and a posting "
     f"that names fewer than {MIN_SKILLS_FOR_FULL_SCORE} skills is scored out of {MIN_SKILLS_FOR_FULL_SCORE}."
 )
 
@@ -3190,7 +3523,7 @@ def save_fast_state(state: Dict[str, Any]) -> None:
 
 _FAST_RECORD_FIELDS = (
     "job_id", "source", "title", "company", "location", "also_in", "duplicate_ids", "posting_key", "workplace_type",
-    "is_easy_apply", "skill_match_pct", "matched_skills", "missing_skills", "min_experience_years",
+    "is_easy_apply", "skill_match_pct", "matched_skills", "missing_skills", "any_one_of", "min_experience_years",
     "max_experience_years", "experience_requirement", "job_url", "apply_url", "posted_at",
 )
 

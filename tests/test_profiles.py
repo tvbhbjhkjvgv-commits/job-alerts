@@ -96,6 +96,10 @@ check("a fitting posting passes every filter", core.rejection_reason(fits, candi
 core.score_job(fits)
 check("score: the candidate's own skills, a hand-typed one among them", fits["skill_match_pct"] >= 80 and "guidewire" in fits["matched_skills"]
       and "spring boot" in fits["matched_skills"], f"{fits['skill_match_pct']} {fits['matched_skills']} {fits['missing_skills']}")
+one_of = core.score_job(job("Java Developer", "3 years of experience. Any one of Java/Python/Go/C#. MySQL and microservices."))
+check("an 'any one of' list is met by one skill of the candidate's; the others in it are not missing",
+      one_of["missing_skills"] == [] and one_of["any_one_of"] == [{"have": ["java"], "others": ["c#", "golang", "python"]}],
+      f"{one_of['missing_skills']} {one_of['any_one_of']}")
 no_java = job("Backend Developer", "3 years of experience building REST services in Go and PostgreSQL.")
 check("a posting with none of the must-have skills is dropped", core.rejection_reason(no_java, candidate_yoe=3.0) == core.NO_MUST_HAVE
       and core.is_role_mismatch_reason(core.NO_MUST_HAVE), core.rejection_reason(no_java, candidate_yoe=3.0))

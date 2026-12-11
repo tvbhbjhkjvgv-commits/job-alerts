@@ -178,6 +178,21 @@ cases = [
     ("ML engineer / data scientist is decided by the description", "Machine Learning Engineer/Data Scientist", PY, KEEP),
     ("AI title without role noun, real GenAI dev work", "GEN AI", GEN, KEEP),
     ("no description", "Software Engineer", "", KEEP),
+    # "Any one of ..." lists: one skill the candidate has meets the line.
+    ("any one of a long list that has Python", "Software Engineer",
+     "Proficiency in any one of Python/C/JS/Node/C#/Ruby/Rust/CPP/Go.\nBuild services in Python.", KEEP),
+    ("any-one list met by JavaScript, Python named elsewhere", "Software Engineer",
+     "Python scripting for tooling.\nStrong in any one of JS/Node/C#/Ruby/Rust/Go.", KEEP),
+    ("any-one list the candidate has nothing from", "Software Engineer",
+     "Python scripting for tooling.\nStrong in any one of C#/Ruby/Rust/Go.", "Different stack: .NET"),
+    ("'(any one)' after the list", "Backend Developer",
+     "Java / C# / Go / JavaScript (any one).\nPython for scripts.", KEEP),
+    ("any-one heading with the list on the lines below", "Software Engineer",
+     "Python services.\nProficiency in at least one of the following languages:\nJavaScript\nJava\nC++\nGo\nREST APIs.", KEEP),
+    ("a language in a met list that is also required outright", "Software Engineer",
+     "Any one of Python/Java/Go.\nStrong Java and Spring Boot are required.", "Different stack: Java"),
+    ("a language beside a met list, not in it", "Software Engineer",
+     "Python tooling.\nStrong Kotlin, and any one of JavaScript/TypeScript.", "Different stack: Kotlin"),
 ]
 for name, title, desc, want in cases:
     check(name, m.role_mismatch(job(title, desc)), want)
@@ -221,6 +236,41 @@ j = m.score_job(job("Python Developer", "Python, Django, FastAPI, React, Postgre
 check("company blurb skills are ignored", (j["skill_match_pct"], j["missing_skills"]), (100, []))
 j = m.score_job(job("Software Engineer", "Great team, great culture."))
 check("no skills -> 0", j["skill_match_pct"], 0)
+
+print("'Any one of' lists")
+j = m.score_job(job("Software Engineer", "REST APIs, SQL, Git and Docker.\nProficiency in any one of Python/C/JS/Node/C#/Ruby/Rust/CPP/Go."))
+check("any one of nine: what the candidate has is matched, the rest is not missing", (j["skill_match_pct"], j["missing_skills"]), (100, []))
+check("   the skills they have from the list count", j["matched_skills"], ["docker", "git", "javascript", "python", "rest api", "sql"])
+check("   and the job records the list", j["any_one_of"],
+      [{"have": ["javascript", "python"], "others": ["c", "c#", "c++", "golang", "node.js", "ruby", "rust"]}])
+check("   the candidate's mail says so", "Any one asked, you have:</b> javascript, python" in m.compact_table([j])
+      and "not needed: c, c#, c++, golang +3" in m.compact_table([j]), True)
+j = m.score_job(job("Python Developer", "Python, Django, REST APIs, PostgreSQL.\nExperience with at least one of AWS, Azure or GCP."))
+check("at least one of three clouds", (j["skill_match_pct"], j["missing_skills"], j["any_one_of"]),
+      (100, [], [{"have": ["azure"], "others": ["aws", "gcp"]}]))
+j = m.score_job(job("Python Developer", "Python, Django, REST APIs, PostgreSQL.\nAWS / Azure / GCP (any one)."))
+check("the list first, '(any one)' after it", (j["missing_skills"], j["any_one_of"]), ([], [{"have": ["azure"], "others": ["aws", "gcp"]}]))
+j = m.score_job(job("Python Developer", "Python, Django, REST APIs, PostgreSQL.\nHands-on with any cloud platform such as AWS, Azure or GCP."))
+check("'any cloud platform such as ...'", j["missing_skills"], [])
+j = m.score_job(job("Python Developer", "Python, Django and PostgreSQL.\nAt least one of the following:\nReact\nAngular\nVue\nDocker, Kafka and Jenkins."))
+check("a heading with the list below it; the next requirement is not part of the list", (j["missing_skills"], j["any_one_of"]),
+      (["jenkins", "kafka"], [{"have": ["react"], "others": ["angular", "vue"]}]))
+j = m.score_job(job("Software Engineer", "Python, REST APIs, SQL and Git.\nAny one of Angular/Vue/Svelte."))
+check("a list the candidate has nothing from is scored as before", (j["missing_skills"], j["any_one_of"]), (["angular", "vue"], []))
+j = m.score_job(job("Software Engineer", "Python, Django and Docker.\nAny one of Python/Java.\nJava 17 and Kafka in production."))
+check("a skill of a met list that is asked for again elsewhere is still missing", (j["missing_skills"], j["any_one_of"]),
+      (["java", "kafka"], [{"have": ["python"], "others": []}]))
+j = m.score_job(job("Software Engineer", "Python and Django.\nAny one of React/Angular and strong Kafka knowledge."))
+check("what follows the list in prose is not part of it", j["missing_skills"], ["kafka"])
+j = m.score_job(job("Software Engineer", "Python and Django.\nWe are one of the leading providers of cloud solutions on AWS, Azure and GCP."))
+check("'one of the leading ...' is not a choice", (j["missing_skills"], j["any_one_of"]), (["aws", "gcp"], []))
+j = m.score_job(job("Software Engineer", "Python and Django.\nAt least one year of experience with Kafka, Jenkins and React."))
+check("'at least one year of ...' is not a choice", (j["missing_skills"], j["any_one_of"]), (["jenkins", "kafka"], []))
+j = m.score_job(job("Python Developer", "Python, Django, REST APIs, PostgreSQL.\nNice to have: any one of AWS, GCP or Kafka."))
+check("a nice-to-have list the candidate has nothing from still counts half", (j["skill_match_pct"], j["missing_skills"]),
+      (round(4 / 5.5 * 100), ["aws", "gcp", "kafka"]))
+check("'either A or B'", [sorted(c["skills"]) for c in m.skill_choices(["Experience in either React or Angular is needed."])], [["angular", "react"]])
+check("one name after 'one of' is not a choice", m.skill_choices(["Python is one of our core languages.", "One of Python's strengths."]), [])
 
 print("Duplicate openings")
 a = job("Platform Software Engineer 2", "Same text " * 30, job_id="1", location="Ahmedabad, Gujarat, India", company="Oracle")

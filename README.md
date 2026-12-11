@@ -34,14 +34,14 @@ A new candidate starts on a **free trial** of 7 days (the length can be changed 
 
 ### What the candidate receives
 
-Each alert mail is a title and the job tables, nothing else: match percentage, the job with its link and company, where, the years asked for, when it was posted, and which of the person's skills the posting names. The table is sized to fit a mail window, so it reads without scrolling sideways. Nothing about how or where the scans run is in any mail.
+Each alert mail is a title and the job tables, nothing else: match percentage, the job with its link and company, where, the years asked for, when it was posted, and which of the person's skills the posting names (with a line for each "any one of" list the person meets). The table is sized to fit a mail window, so it reads without scrolling sideways. Nothing about how or where the scans run is in any mail.
 
 ### What each setting does
 
 | Setting | Effect |
 |---|---|
 | Roles | The LinkedIn search words, and the job titles that are kept. A title is kept when it has every word of one role, in any order. |
-| Skills | The match percentage is the share of a posting's skills that are in this list. |
+| Skills | The match percentage is the share of a posting's skills that are in this list. A list the posting asks **any one of** ("any one of Python / C / JS / Node / C# / Go", "at least one of AWS, Azure or GCP", "Java / Python (any one)") is met by one skill from this list: the others in it are not counted as missing, and the mail says "Any one asked, you have: ...". |
 | Must-have skills | A posting that names none of these is dropped. Leave empty for no such rule. |
 | Python developer rules | For Python and GenAI developers. Also drops jobs that mention Python but are really Java, .NET, Node, data-engineering or DevOps jobs. |
 | Job families to leave out | For everyone else: a job whose title belongs to a ticked family (Java, .NET, QA / testing, ...) is dropped, unless the title also names a must-have skill. |

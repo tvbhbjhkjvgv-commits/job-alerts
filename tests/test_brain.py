@@ -162,6 +162,10 @@ check("with it, a skill no list has is counted, here one the candidate lacks",
       and smart["missing_skills"] == ["workfront fusion"], f"{smart['job_skills']} {smart['matched_skills']} {smart['missing_skills']}")
 check("a skill the model names but the posting never mentions is not counted", "tableau" not in smart["job_skills"])
 check("the rules' own reading of the years stands; the model's is not used over it", core.parse_experience_requirement(smart) == (2.0, 3.0))
+one_of = core.score_job(posting("Data Analyst. Strong SQL and Excel. Any one of Power BI/Tableau/Qlik/Spotfire.",
+                                required=["SQL", "Excel", "Power BI", "Tableau", "Qlik", "Spotfire"], optional=[]))
+check("what an 'any one of' list left out for the candidate is not put back by the model",
+      one_of["job_skills"] == ["excel", "power bi", "sql"] and one_of["missing_skills"] == [], f"{one_of['job_skills']} {one_of['missing_skills']}")
 
 quiet = posting("Data Analyst for our reporting team. Experience level wanted: 3. SQL needed.", required=["SQL"], optional=[], min_years=3, max_years=None)
 check("where the rules read no years the model's figure fills in, when the text holds it", core.parse_experience_requirement(quiet) == (3.0, None),

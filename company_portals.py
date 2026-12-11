@@ -899,7 +899,7 @@ def save_state(state: Dict[str, Any], path: Any = None) -> None:
 
 _RECORD_FIELDS = (
     "job_id", "portal", "source", "title", "company", "location", "also_in", "duplicate_ids", "posting_key", "workplace_type",
-    "is_easy_apply", "skill_match_pct", "matched_skills", "missing_skills", "min_experience_years", "max_experience_years",
+    "is_easy_apply", "skill_match_pct", "matched_skills", "missing_skills", "any_one_of", "min_experience_years", "max_experience_years",
     "experience_requirement", "job_url", "apply_url", "posted_time", "freshness_badge", "found_at",
 )
 
