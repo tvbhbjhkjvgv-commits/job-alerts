@@ -2279,6 +2279,8 @@ def _search_budget_seconds() -> float:
 SEARCH_STATS: Dict[str, int] = {"pages": 0, "failed": 0, "next_term": 0, "cut": 0}
 # The id of every card the searches saw since the watcher last cleared it, kept or not.
 SEARCH_SEEN: Set[str] = set()
+# How each search of the fast alert's last scan went, for the log: one entry per search.
+SEARCH_TRACE: List[Dict[str, Any]] = []
 
 
 _JOB_URN_RE = re.compile(r"jobPosting:(\d{6,20})")
@@ -2451,6 +2453,30 @@ def _newest_first(ages: Sequence[float | None]) -> bool:
     return ages[-1] >= ages[0] and all(later >= earlier - step for earlier, later in zip(ages, ages[1:]))
 
 
+def _why_read_on(may_stop: bool, was_caught_up: bool, news: int, ages: Sequence[float | None], look_back: float) -> str:
+    """For the log: why a search of the fast alert did not end at the page it had just read."""
+    if not may_stop:
+        return "its turn to be read in full" if was_caught_up else "not caught up"
+    if news:
+        return f"{news} card(s) not shown before"
+    if not _newest_first(ages):
+        minutes = " ".join("?" if age is None else str(round(age * 60)) for age in ages)
+        return f"page not in order of age (minutes: {minutes})" if ages else "no card on the page could be read"
+    return f"page reaches back {round(ages[-1] * 60)} min, less than the look-back"
+
+
+def _search_trace_text(entry: Dict[str, Any]) -> str:
+    """One search of the fast alert as the log shows it."""
+    asked = entry["main"].get("asked", 0)
+    easy = entry["easy"].get("asked", 0)
+    how = entry["how"]
+    if how == "complete":
+        how = f"read on: {entry['why']}" if entry["why"] else "ended at its newest page"
+    elif entry["why"]:
+        how = f"{how} ({entry['why']})"
+    return f"{entry['term']}: {asked} page(s){f' + {easy} for Easy Apply' if easy else ''}, {how}"
+
+
 def scrape_linkedin_guest_jobs(
     hours: float,
     target_count: int,
@@ -2565,6 +2591,7 @@ def scrape_linkedin_guest_jobs(
                 chain.refusals = 0  # each page has its own tries; the time limit ends a search that is refused
             resp = _get_search_page(chain, _search_url(term, loc, f_tpr, easy, start, watching), backoff, search_deadline, what,
                                     by_streak=watching)
+            ending["asked"] = ending.get("asked", 0) + 1
             if resp is None:
                 ending["refused"] = True
             cards = BeautifulSoup(resp.text, "html.parser").find_all("li") if resp is not None and resp.text.strip() else []
@@ -2626,8 +2653,11 @@ def scrape_linkedin_guest_jobs(
         showing: Set[str] = set()                                 # ... and the ones it shows now
         fresh = 0   # postings of this search that the watcher has not dealt with before
         kept = 0
-        ending: Dict[str, bool] = {}
+        ending: Dict[str, Any] = {}
+        easy_ending: Dict[str, Any] = {}
         complete = False
+        trace = {"term": term, "main": ending, "easy": easy_ending, "why": "", "how": "not begun"}
+        SEARCH_TRACE.append(trace)
         try:
             for cards in result_pages(term, loc, False, ending):
                 ages: List[float | None] = []
@@ -2657,9 +2687,12 @@ def scrape_linkedin_guest_jobs(
                 if may_stop and not news and _newest_first(ages) and ages[-1] >= look_back:
                     complete = True
                     break
+                if not trace["why"]:
+                    trace["why"] = _why_read_on(may_stop, search in (caught_up or {}), news, ages, look_back)
                 yield "news" if fresh else "more"
             complete = (complete or ending.get("reached_end", False)) and not ending.get("refused", False)
         finally:
+            trace["how"] = "complete" if complete else "refused" if ending.get("refused") else "cut short"
             # Also when the time ran out in the middle (_SearchCutShort), or the caller closed this
             # search before its last page (GeneratorExit): then the search is not caught up.
             if caught_up is not None and complete:
@@ -2669,7 +2702,7 @@ def scrape_linkedin_guest_jobs(
         if not fresh:
             return
         # Something new: the Easy Apply query tells which of it can be applied to on LinkedIn itself.
-        for cards in result_pages(term, loc, True):
+        for cards in result_pages(term, loc, True, easy_ending):
             ages = []
             news = 0
             for card in cards:
@@ -2713,6 +2746,7 @@ def scrape_linkedin_guest_jobs(
             cut_short = True
     else:
         # The fast alert. `place` is a keyword's place in `terms`; a keyword has one search per location.
+        SEARCH_TRACE.clear()
         quick = {place for place, term in enumerate(terms) if all(can_end_early(term, loc) for loc in locs)}
         searches = [(place, newest_only(term, loc)) for place, term in enumerate(terms) for loc in locs]
         unfinished = {place: len(locs) for place in range(len(terms))}
@@ -2781,6 +2815,8 @@ def scrape_linkedin_guest_jobs(
     SEARCH_STATS["cut"] = int(cut_short)
     if terms:
         SEARCH_STATS["next_term"] = (first_term + (resume if cut_short else 0)) % len(terms)
+    if watching and SEARCH_TRACE:
+        LOG.info("How each search went: %s.", "; ".join(_search_trace_text(entry) for entry in SEARCH_TRACE))
     if cut_short and watching:
         LOG.warning("Search of %s ran out of time after %d of %d keyword(s); the next scan carries on from there.",
                     ", ".join(locs), terms_done, len(terms))
