@@ -519,22 +519,27 @@ with FakeTime():
     search(known_ids=known, caught_up=caught_up, read_in_full={"Django"})
 check("... when it is another keyword's turn, this one still ends at its first page", len(Net.calls) == 1 and set(caught_up) == {SEARCH}, str(len(Net.calls)))
 
-# A reading that LinkedIn refused in the middle: the next one must not stop at the first page.
+# A reading that LinkedIn refused in the middle adds nothing to the search's record: the next one
+# starts at the top again and reads down to the part shown before. No further: a refused scan must
+# not make the next one ask for more.
 board.posts["Python Developer"][0:0] = [(4470003000 + n, 1, False) for n in range(12)]  # twelve new postings: more than one page
 board.refuse = lambda proxy, url: asked(url)[2] >= 10                                    # page 1 is refused
+before = {name: set(cards) for name, cards in caught_up.items()}
 setup(board.answer)
 with FakeTime():
     found = search(known_ids=known, caught_up=caught_up, budget_seconds=60)
 known |= {j["job_id"] for j in found}
-check("a reading cut off by a refusal: the search is no longer caught up", caught_up == {} and len([j for j in found if j["job_id"].startswith("44700030")]) == 10,
-      f"{caught_up} {len(found)}")
+check("a reading cut off by a refusal: what it found is handed on, and the search's record stays as the last complete reading left it",
+      caught_up == before and len([j for j in found if j["job_id"].startswith("44700030")]) == 10, f"{len(caught_up.get(SEARCH, ()))} {len(found)}")
 board.refuse = lambda proxy, url: False
 setup(board.answer)
 with FakeTime():
     found = search(known_ids=known, caught_up=caught_up)
 new = sorted(j["job_id"] for j in found if j["job_id"] not in known)
-check("... so the next reading goes through every page and finds the two postings behind the first page",
-      new == ["4470003010", "4470003011"] and len(Net.calls) >= 5 and set(caught_up) == {SEARCH}, f"{new} {len(Net.calls)}")
+plan = [asked(url)[1:3] for _, url in Net.calls]
+check("... so the next reading finds the two postings behind the first page: from the top down to the part shown before, and no further",
+      new == ["4470003010", "4470003011"] and plan == [(False, 0), (False, 10), (False, 20), (True, 0)]
+      and len(caught_up[SEARCH]) == len(before[SEARCH]) + 12, f"{new} {plan}")
 
 # Several keywords: first the newest page of every search, then the deeper pages.
 KEYWORDS = ["A", "B", "C"]
@@ -599,6 +604,7 @@ check("a search begins with the keyword it is told to, and still asks for all of
       route()[:3] == [("B", 0), ("C", 0), ("A", 0)] and len(route()) == 9 and len(caught_up) == 3, str(route()))
 check("... and when it finishes, the next one begins where this one began", m.SEARCH_STATS["next_term"] == 1 and m.SEARCH_STATS["cut"] == 0, str(m.SEARCH_STATS))
 many.refuse = lambda proxy, url: True
+before = {name: set(cards) for name, cards in caught_up.items()}
 setup(many.answer)
 with FakeTime() as clock:
     watch(set(), caught_up, first_term=2, budget_seconds=60)
@@ -609,7 +615,13 @@ check("... the waits grow while the address goes on being refused: 4, 7, 13, 25 
       clock.slept == [4.0, 7.0, 13.0, 25.0] and [keyword for keyword, _ in route()] == ["C"] * 5, f"{clock.slept} {route()}")
 check("... and that wait is kept by the next scan: the address is not asked again before it is over",
       still_resting == (0, 25.0), str(still_resting))
-check("... a search that was refused is no longer caught up; one that was never begun keeps its standing", set(caught_up) == {"B|Hyderabad"}, str(caught_up))
+check("... and the refused scan leaves every search's record as it was", caught_up == before and len(before) == 3, str(sorted(caught_up)))
+many.refuse = lambda proxy, url: False
+setup(many.answer)
+with FakeTime():
+    watch({str(job_id) for rows in many.posts.values() for job_id, _, _ in rows}, caught_up)
+check("... so the scan after it has nothing more to read because of the refusal: the three newest pages, three requests",
+      route() == FIRST_PAGES and len(Net.calls) == 3, str(route()))
 
 # Out of time among the deeper pages: the first full reading of the next search goes to another keyword.
 many = three_keywords()
@@ -634,13 +646,20 @@ known = set(m.SEARCH_SEEN)
 for k, name in enumerate(KEYWORDS):
     many.posts[name].insert(0, (4470004950 + k, 1, False))
 many.refuse = lambda proxy, url: asked(url)[2] >= 10
+before = {name: set(cards) for name, cards in caught_up.items()}
 setup(many.answer)
 with FakeTime():
     found = watch(known, caught_up, budget_seconds=20)
 new = sorted(j["job_id"] for j in found if j["job_id"] not in known)
 check("news under every keyword and no search can be finished: all three new postings are found all the same",
       new == ["4470004950", "4470004951", "4470004952"], str(new))
-check("... and none of the searches counts as caught up, so the next scan reads them through", caught_up == {} and m.SEARCH_STATS["cut"] == 1, str(caught_up))
+check("... the searches' records are left as they were", caught_up == before and len(before) == 3 and m.SEARCH_STATS["cut"] == 1, str(sorted(caught_up)))
+many.refuse = lambda proxy, url: False
+setup(many.answer)
+with FakeTime():
+    watch(known | set(new), caught_up)
+check("... so the next scan reads each search from the top down to the part shown before: two pages each, and no full reading",
+      route() == FIRST_PAGES + [("A", 10), ("B", 10), ("C", 10)] and len(Net.calls) == 6, str(route()))
 
 # A posting the watcher knows from another keyword's search must not end this search early.
 other = Board({"B": [(4470006100 + n, 2 * n + 30, False) for n in range(15)]})
@@ -694,7 +713,7 @@ def history(seed):
         setup(board.answer)
         m.SEARCH_STATS["next_term"] = 0
         with FakeTime() as clock:
-            found = search(known_ids=set(state["known"]), caught_up=state["caught_up"], keywords_list=names,
+            found = search(known_ids=set(state["known"]), caught_up=state["caught_up"], keywords_list=names, full_due=state["due"],
                            read_in_full=in_full, first_term=state["first_term"], budget_seconds=budget, look_back_hours=look_back)
         returned = {j["job_id"] for j in found}
         state["known"] |= m.SEARCH_SEEN
@@ -713,7 +732,7 @@ def history(seed):
                 return f"{name} counts as caught up with a posting it never showed beneath one it did"
         return ""
 
-    state = {"known": set(), "caught_up": {}, "first_term": 0, "returned": set()}
+    state = {"known": set(), "caught_up": {}, "first_term": 0, "returned": set(), "due": []}
     look_back = rng.choice([0.0, 0.25])
     minute = -30
     while minute < 0:
@@ -726,7 +745,7 @@ def history(seed):
         if wrong:
             return wrong
         minute += 2
-    for _ in range(2):   # LinkedIn answers again, and there is time
+    for _ in range(4):   # LinkedIn answers again, and there is time: one full reading that is still due per scan
         wrong = scan("none", 600, set())
         if wrong:
             return wrong
@@ -735,6 +754,8 @@ def history(seed):
         return f"{len(everything - state['returned'])} posting(s) were never handed on"
     if len(state["caught_up"]) != 3:
         return "not every search is caught up at the end"
+    if state["due"]:
+        return f"{len(state['due'])} full reading(s) are still due after four quiet scans"
     scan("none", 600, set())
     if len(Net.calls) != 3:
         return f"a scan with nothing new took {len(Net.calls)} requests"
@@ -822,25 +843,39 @@ with FakeTime():
 check("... a busy search then costs two requests when nothing is new: down to the page that reaches 15 minutes back",
       [asked(u)[1:3] for _, u in Net.calls] == [(False, 0), (False, 10)], str([asked(u)[1:3] for _, u in Net.calls]))
 
-# A keyword whose turn it is to be read in full, and which the scan never reaches, keeps its turn.
+# One full reading per scan. The turns wait in a queue, and a reading that was not completed keeps its place.
 many = three_keywords()
 setup(many.answer)
-caught_up = {}
+caught_up, due = {}, []
 with FakeTime():
-    watch(set(), caught_up)
+    watch(set(), caught_up, full_due=due)
 known = set(m.SEARCH_SEEN)
+check("the first reading of every search is a full one, and leaves nothing waiting", len(caught_up) == 3 and due == [], str(due))
+setup(many.answer)
+with FakeTime():
+    watch(known, caught_up, read_in_full={"B", "C"}, full_due=due)
+check("two keywords' turns in one scan: one is read in full by it, the other waits for the next scan",
+      route() == FIRST_PAGES + [("B", 10), ("B", 20)] and due == ["C|Hyderabad"], f"{route()} {due}")
 many.refuse = lambda proxy, url: True
 setup(many.answer)
 with FakeTime():
-    watch(known, caught_up, read_in_full={"C"}, budget_seconds=20)
-check("the scan is refused before it reaches C, whose turn it was to be read in full: C is no longer caught up, B still is",
-      set(caught_up) == {"B|Hyderabad"}, str(set(caught_up)))
+    watch(known, caught_up, read_in_full={"A"}, full_due=due, budget_seconds=20)
+check("a scan that is refused: the reading that was due stays first in the queue, and the keyword whose turn came joins behind it",
+      due == ["C|Hyderabad", "A|Hyderabad"], str(due))
 many.refuse = lambda proxy, url: False
 setup(many.answer)
 with FakeTime():
-    watch(known, caught_up)
-check("... so the next scan gives C its full reading, although it is not C's turn any more",
-      [step for step in route() if step[0] == "C"] == [("C", 0), ("C", 10), ("C", 20)] and [step for step in route() if step[0] == "B"] == [("B", 0)], str(route()))
+    watch(known, caught_up, full_due=due)
+check("... the next scan gives C its full reading, although it is nobody's turn, and A's waits one scan more",
+      route() == FIRST_PAGES + [("C", 10), ("C", 20)] and due == ["A|Hyderabad"], f"{route()} {due}")
+setup(many.answer)
+with FakeTime():
+    watch(known, caught_up, full_due=due)
+check("... then A's", route() == FIRST_PAGES + [("A", 10), ("A", 20)] and due == [], f"{route()} {due}")
+setup(many.answer)
+with FakeTime():
+    watch(known, caught_up, full_due=due)
+check("... and a scan with nothing due and nothing new asks for the three newest pages and no more", route() == FIRST_PAGES and len(Net.calls) == 3, str(route()))
 
 # Among the deeper pages, a search that holds something new goes first: its second query marks it Easy Apply.
 many = three_keywords()

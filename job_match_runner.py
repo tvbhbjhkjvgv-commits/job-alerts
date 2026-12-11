@@ -2491,6 +2491,7 @@ def scrape_linkedin_guest_jobs(
     read_in_full: Set[str] | None = None,
     first_term: int = 0,
     look_back_hours: float = 0.0,
+    full_due: List[str] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Direct live guest-endpoint scraper for LinkedIn jobs.
@@ -2507,15 +2508,19 @@ def scrape_linkedin_guest_jobs(
       - the second query, which only tells Easy Apply apart, is made for a search that returned a
         posting not in known_ids, and skipped otherwise;
       - a search ends at the first page on which it shows nothing it has not shown before, when
-        all of this is true: the search is in caught_up, its keyword is not in read_in_full, and
+        all of this is true: the search is in caught_up, it is not being read in full, and
         LinkedIn really sorted that page by date. caught_up is the watcher's record of the searches
-        ("keyword|place") whose last reading was complete, each with the cards it has shown; it is
-        added to and taken from here. What the search itself has shown is what counts, not what
-        the watcher knows: a posting known from another keyword's search can stand above one that
-        is not. A search that was refused or ran out of time is read in full next time, so nothing
-        between the top and the part it has shown is skipped. read_in_full names the keywords
-        whose turn it is to be read in full anyway. A keyword whose turn it was, and whose search
-        never began, is read in full by the next search instead.
+        ("keyword|place") that have been read to their end, each with the cards its complete
+        readings have shown; it is added to here. What the search itself has shown is what counts,
+        not what the watcher knows: a posting known from another keyword's search can stand above
+        one that is not. Only a complete reading adds to the record. One that was refused or ran
+        out of time leaves it as it was, so the next reading starts at the top again and reads
+        down to the part shown before: nothing in between is skipped, and nothing is read twice
+        that need not be (a refused scan must not make the next one ask for more).
+      - read_in_full names the keywords whose turn it is to be read in full anyway. They wait in
+        full_due, the watcher's queue, and one search is read in full per scan, so that no scan
+        carries more than its share; a reading that was not completed stays first in the queue.
+        Without a queue (full_due is None) every keyword in read_in_full is read in full at once.
       - nor does a search end before it has reached postings look_back_hours old: a posting that
         LinkedIn shows late stands among older ones, not at the top.
       - every search is first asked for its newest page, beginning with keyword number first_term:
@@ -2638,8 +2643,11 @@ def scrape_linkedin_guest_jobs(
                 if mode_jobs >= mode_cap:
                     break
 
+    in_full: Set[str] = set()    # the searches read in full by this scan although they are caught up
+    full_done: Set[str] = set()  # the searches of this scan that were read to their end from the top
+
     def can_end_early(term: str, loc: str) -> bool:
-        return caught_up is not None and f"{term}|{loc}" in caught_up and term not in (read_in_full or ())
+        return caught_up is not None and f"{term}|{loc}" in caught_up and f"{term}|{loc}" not in in_full
 
     def newest_only(term: str, loc: str):
         """The fast alert's search: the newest postings first, and no further than they are new.
@@ -2693,12 +2701,13 @@ def scrape_linkedin_guest_jobs(
             complete = (complete or ending.get("reached_end", False)) and not ending.get("refused", False)
         finally:
             trace["how"] = "complete" if complete else "refused" if ending.get("refused") else "cut short"
-            # Also when the time ran out in the middle (_SearchCutShort), or the caller closed this
-            # search before its last page (GeneratorExit): then the search is not caught up.
+            # Only a complete reading adds to the record. When the time ran out in the middle
+            # (_SearchCutShort), the caller closed this search before its last page (GeneratorExit)
+            # or a page was refused, the record stays as it was (see the docstring).
             if caught_up is not None and complete:
                 caught_up[search] = shown | showing
-            elif caught_up is not None:
-                caught_up.pop(search, None)
+            if complete and not may_stop:
+                full_done.add(search)
         if not fresh:
             return
         # Something new: the Easy Apply query tells which of it can be applied to on LinkedIn itself.
@@ -2747,6 +2756,12 @@ def scrape_linkedin_guest_jobs(
     else:
         # The fast alert. `place` is a keyword's place in `terms`; a keyword has one search per location.
         SEARCH_TRACE.clear()
+        due = full_due if full_due is not None else []
+        for term in terms:
+            for loc in locs:
+                if term in (read_in_full or ()) and f"{term}|{loc}" not in due:
+                    due.append(f"{term}|{loc}")
+        in_full.update(due if full_due is None else due[:1])
         quick = {place for place, term in enumerate(terms) if all(can_end_early(term, loc) for loc in locs)}
         searches = [(place, newest_only(term, loc)) for place, term in enumerate(terms) for loc in locs]
         unfinished = {place: len(locs) for place in range(len(terms))}
@@ -2792,13 +2807,8 @@ def scrape_linkedin_guest_jobs(
             for _, search in searches:
                 search.close()  # a search stopped before its last page is not caught up (see newest_only)
         terms_done = sum(1 for left in unfinished.values() if not left)
-        # A keyword whose turn it was to be read in full, and whose search never began: it is read in
-        # full next time instead (a search that began and was cut is not caught up either, see above).
-        if caught_up is not None:
-            for place, term in enumerate(terms):
-                if unfinished[place] and term in (read_in_full or ()):
-                    for loc in locs:
-                        caught_up.pop(f"{term}|{loc}", None)
+        # A full reading that was completed leaves the queue; one that was not stays first in it.
+        due[:] = [search for search in due if search not in full_done]
         if not first_pages_read:
             resume = at  # the keyword whose newest page was not read
         else:
@@ -4368,9 +4378,10 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
     """One scan of Hyderabad: judge the postings not judged before and send an alert if one qualifies.
 
     watch: what the watcher remembers from one pass to the next of the same run - the number of
-    passes, the cards already dealt with ("seen"), the searches whose last reading was complete and
-    what each has shown ("caught_up"), the postings still waiting for their description
-    ("carried"), and the keyword the next search begins with.
+    passes, the cards already dealt with ("seen"), the searches that have been read to their end
+    and what each has shown ("caught_up"), the searches waiting to be read in full ("full_due"),
+    the postings still waiting for their description ("carried"), and the keyword the next search
+    begins with.
     """
     RUN_NOTES.clear()
     SEARCH_STATS.update(pages=0, failed=0, cut=0)
@@ -4397,6 +4408,8 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
             "read_in_full": {term for place, term in enumerate(keywords) if (number + place) % FAST_FULL_SEARCH_EVERY == 0},
             "first_term": int(watch.get("first_term", 0)),
             "look_back_hours": FAST_LOOK_BACK_MINUTES / 60.0,
+            # ... one full reading per pass: the turns wait here, and one not completed keeps its place.
+            "full_due": watch.setdefault("full_due", []),
         },
         jd_budget_seconds=FAST_JD_BUDGET_SECONDS,
         carried=carried,

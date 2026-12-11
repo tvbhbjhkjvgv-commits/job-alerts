@@ -299,6 +299,7 @@ check("no search ends before it has reached postings a quarter of an hour old",
       all(o["look_back_hours"] == m.FAST_LOOK_BACK_MINUTES / 60 == 0.25 for o in options))
 check("a scan is told which cards the earlier scans dealt with", "990" in options[1]["known_ids"] and {"990", "991", "992"} <= options[3]["known_ids"]
       and options[0]["caught_up"] is options[6]["caught_up"], str(sorted(options[3]["known_ids"]))[-80:])
+check("... and the queue of full readings is the same one from scan to scan", options[0]["full_due"] is options[6]["full_due"] and options[0]["full_due"] == [])
 check("... and to start with the keyword the scan before it did not reach", [o["first_term"] for o in options] == [0, 1, 2, 3, 4, 5, 6], str([o["first_term"] for o in options]))
 check("the watcher takes the proxy kept for fast alerts", m.PROXY_FAST_JOB is True)
 

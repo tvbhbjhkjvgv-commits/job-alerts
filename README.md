@@ -92,7 +92,7 @@ A watcher scans its candidate's city every 2 minutes (`INTERVAL_MINUTES` in `fas
 
 To stay inside that:
 
-- **The newest page of every search comes first.** Whatever was posted since the last scan stands there, and a quiet search with nothing new costs one request. Only then does the scan read deeper: the searches that have news, any search that was refused or cut short the time before, and one full reading of each keyword every fifth scan, the keywords taking turns.
+- **The newest page of every search comes first.** Whatever was posted since the last scan stands there, and a quiet search with nothing new costs one request. Only then does the scan read deeper: the searches that have news, and one search in full (each keyword's turn comes every fifth scan; the turns wait in a queue, one to a scan). A scan that LinkedIn refused or that ran out of time does not make the next one ask for more: that one reads from the top down to what the search has shown before.
 - **No search ends before it has reached postings 15 minutes old.** LinkedIn sometimes shows a posting late, among older ones instead of at the top. One that is up to 15 minutes old when it first shows is still found by the next scan.
 - **Descriptions are asked for newest posting first.** A posting whose description did not arrive is handed to the next scan, which asks for it directly instead of searching for it again.
 - **A scan that ran out of time is followed by the next at once** (though never sooner than 30 seconds after it began), and that one carries on where the first stopped. So a watcher that LinkedIn is refusing keeps trying instead of sitting out the rest of its 2 minutes.
