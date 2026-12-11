@@ -2315,6 +2315,15 @@ FAST_LIST_MAX_PAGES = 10
 # A list that the fast alert could not finish is carried on by the next scan where it stopped,
 # if that scan asks within this many seconds. After that the list has moved on too far.
 FAST_RESUME_SECONDS = 120.0
+# A list that holds a card this many minutes older than the time it was asked for was not computed
+# for that question: it is a copy LinkedIn had kept (see FAST_WINDOW_SPREAD_SECONDS). The search
+# is then asked once more, with a number of seconds further on.
+FAST_COPY_TOLERANCE_MINUTES = 3.0
+
+
+def _clock_minute() -> int:
+    """The minute on the clock, counted from 1970: what the fast alert's number of seconds follows."""
+    return int(time.time() // 60)
 
 
 _JOB_URN_RE = re.compile(r"jobPosting:(\d{6,20})")
@@ -2496,18 +2505,28 @@ def _minutes_text(ages: Sequence[float | None], most: int = 8) -> str:
 def _search_trace_text(entry: Dict[str, Any]) -> str:
     """One search of the fast alert as the log shows it.
 
-    "Python Developer: 1 page(s) [7], 9-28 min old, 2 new (9 14 min old) + 1 for Easy Apply [3]":
-    the cards each page held, the youngest and the oldest card of the list, and the age of every
-    posting the watcher had not seen before. A list whose youngest card is older than the minutes
-    asked for was answered by a server of LinkedIn's that is behind.
+    "Python Developer: 1 page(s) [7] for 27 min, 9-25 min old, 2 new (9 14 min old) + 1 for Easy Apply [3]":
+    the cards each page held, the minutes that were asked for, the youngest and the oldest card of
+    the list, and the age of every posting the watcher had not seen before. A list with a card
+    older than the minutes asked for is a copy LinkedIn had kept; what the search returned when
+    it was asked again follows it.
     """
+    def pages(ending: Dict[str, Any], minutes: float | None) -> str:
+        text = f"{ending.get('asked', 0)} page(s) [{' '.join(ending.get('cards', []))}]"
+        return text + (f" for {minutes:.0f} min" if minutes else "")
+
+    def span(ages: Sequence[float | None]) -> str:
+        known = [age for age in ages if age is not None]
+        return f", {round(min(known) * 60)}-{round(max(known) * 60)} min old" if known else ""
+
     main, easy = entry["main"], entry["easy"]
-    text = f"{entry['term']}: {main.get('asked', 0)} page(s) [{' '.join(main.get('cards', []))}]"
+    text = f"{entry['term']}: {pages(main, entry.get('minutes'))}"
     if entry.get("from"):
         text += f" from result {entry['from'] + 1} on"
-    ages = [age for age in entry.get("ages", []) if age is not None]
-    if ages:
-        text += f", {round(min(ages) * 60)}-{round(max(ages) * 60)} min old"
+    text += span(entry.get("ages", []))
+    again = entry.get("again")
+    if again is not None:
+        text += f", A COPY LINKEDIN HAD KEPT; asked again: {pages(again['main'], again.get('minutes'))}{span(again['ages'])}"
     if entry.get("new"):
         text += f", {len(entry['new'])} new ({_minutes_text(entry['new'])} min old)"
     if easy.get("asked"):
@@ -2535,6 +2554,7 @@ def scrape_linkedin_guest_jobs(
     recent_minutes: float = 0.0,
     in_progress: Dict[str, Any] | None = None,
     worth_marking: Callable[[Dict[str, Any]], bool] | None = None,
+    spread_seconds: int = 0,
 ) -> List[Dict[str, Any]]:
     """
     Direct live guest-endpoint scraper for LinkedIn jobs.
@@ -2554,6 +2574,15 @@ def scrape_linkedin_guest_jobs(
       - each search asks only for the postings of the last recent_minutes (0: the whole window)
         and reads that list to its end. A page with fewer than LINKEDIN_PAGE_CARDS cards is the
         last one, so a list that fits on one page costs one request.
+      - no list is asked for with the same question twice. LinkedIn keeps the list it computed
+        for a question and hands that copy out again when the same question comes back, so a
+        watcher that repeats itself reads an old list. With spread_seconds, the number of seconds
+        asked for is recent_minutes plus one second for every minute on the clock, beginning
+        again after spread_seconds: every reading is a question LinkedIn has to answer afresh,
+        and all the pages of one list are asked with the list's own number.
+      - a list that holds a card FAST_COPY_TOLERANCE_MINUTES older than the time asked for is a
+        copy all the same (somebody asked that very question before). The search is then asked
+        once more, with a number spread_seconds further on, which the clock never arrives at.
       - the searches are read one after the other, beginning with keyword number first_term. When
         the time runs out, the next scan begins with the keyword this one stopped at
         (SEARCH_STATS["next_term"]), so each gets its turn however few requests a scan is allowed.
@@ -2600,9 +2629,18 @@ def scrape_linkedin_guest_jobs(
     # Calculate dynamic f_TPR
     tpr_seconds = max(3600, int(float(hours) * 3600))
     f_tpr = f"r{tpr_seconds}"
-    # The fast alert asks for the last recent_minutes only - never for more than the whole window.
+    # The fast alert asks for the last recent_minutes only - never for more than the whole window -
+    # and, within `room`, for a number of seconds that follows the clock (see the docstring).
     recent_seconds = int(round(max(0.0, float(recent_minutes)) * 60))
-    watch_tpr = f"r{recent_seconds}" if watching and 0 < recent_seconds < tpr_seconds else f_tpr
+    short_window = watching and 0 < recent_seconds < tpr_seconds
+    room = max(0, min(int(spread_seconds), tpr_seconds - recent_seconds)) if short_window else 0
+
+    def seconds_now() -> int:
+        """The number of seconds a list of the fast alert is asked for when it is begun at this minute."""
+        return recent_seconds + (_clock_minute() % room if room else 0)
+
+    def asked_as(seconds: int) -> str:
+        return f"r{seconds}" if short_window else f_tpr
 
     # Allow scraping as many fresh jobs as possible (up to 100 per term)
     per_term_cap = target_count if target_count > 0 else 100
@@ -2612,7 +2650,8 @@ def scrape_linkedin_guest_jobs(
 
     LOG.info(
         "Starting LinkedIn live guest scraping: %d keywords, %d locations, window=%.1fh (f_TPR=%s)",
-        len(terms), len(locs), hours, watch_tpr,
+        len(terms), len(locs), hours,
+        f"r{recent_seconds}..r{recent_seconds + room - 1}" if room > 1 else asked_as(recent_seconds),
     )
 
     # Two passes per search: Easy Apply jobs first (so they can be labelled), then everything else.
@@ -2736,30 +2775,43 @@ def scrape_linkedin_guest_jobs(
         scan carries on.
         """
         search = f"{term}|{loc}"
+        seconds = seconds_now()
         begin = 0
         if in_progress:
-            if (in_progress.get("search") == search and in_progress.get("window") == watch_tpr
+            # A list that an earlier scan could not finish is carried on with the number of seconds
+            # it was begun with: its pages belong together.
+            noted = re.fullmatch(r"r([0-9]+)", str(in_progress.get("window") or "")) if short_window else None
+            mine = (recent_seconds <= int(noted.group(1)) < recent_seconds + max(1, room)) if noted else in_progress.get("window") == asked_as(seconds)
+            if (in_progress.get("search") == search and mine
                     and 0.0 <= time.monotonic() - float(in_progress.get("at", 0.0)) <= FAST_RESUME_SECONDS):
                 begin = max(0, int(in_progress.get("start", 0)))
+                seconds = int(noted.group(1)) if noted else seconds
             else:
                 in_progress.clear()  # another search's note, or one too old to go by: this list is read from the top
         ending: Dict[str, Any] = {}
         easy_ending: Dict[str, Any] = {}
-        trace: Dict[str, Any] = {"term": term, "main": ending, "easy": easy_ending, "from": begin, "ages": [], "new": [], "how": "cut short"}
+        trace: Dict[str, Any] = {"term": term, "main": ending, "easy": easy_ending, "from": begin, "ages": [], "new": [], "how": "cut short",
+                                 "minutes": seconds / 60 if short_window else None}
         SEARCH_TRACE.append(trace)
-        promising = False
-        for cards in result_pages(term, loc, False, ending, watch_tpr, begin):
-            for card in cards:
-                parsed = read(card, loc, False)
-                if parsed is None:
-                    continue
-                trace["ages"].append(parsed[1])
-                rec = keep(parsed)
-                if rec is not None and parsed[0] not in known_ids:
-                    trace["new"].append(parsed[1])
-                    promising = promising or may_become_an_alert(rec)
-            if in_progress is not None and not ending.get("reached_end"):
-                in_progress.update(search=search, window=watch_tpr, start=ending["next"], at=time.monotonic())
+
+        def read_list(window: str, start: int, told: Dict[str, Any], ages: List[float | None], noted_down: bool) -> bool:
+            """Take one list in, page after page. Returns whether it showed a posting that may be sent."""
+            found = False
+            for cards in result_pages(term, loc, False, told, window, start):
+                for card in cards:
+                    parsed = read(card, loc, False)
+                    if parsed is None:
+                        continue
+                    ages.append(parsed[1])
+                    rec = keep(parsed)
+                    if rec is not None and parsed[0] not in known_ids:
+                        trace["new"].append(parsed[1])
+                        found = found or may_become_an_alert(rec)
+                if noted_down and in_progress is not None and not told.get("reached_end"):
+                    in_progress.update(search=search, window=window, start=told["next"], at=time.monotonic())
+            return found
+
+        promising = read_list(asked_as(seconds), begin, ending, trace["ages"], True)
         if ending.get("refused"):
             # LinkedIn did not answer a page after all its tries: the reading is given up, and the
             # search waits for its next turn. What the pages before it showed is kept.
@@ -2770,10 +2822,26 @@ def scrape_linkedin_guest_jobs(
             return promising
         if not ending.get("reached_end"):
             raise _SearchCutShort()  # the time ran out between two pages
-        trace["how"] = "complete"
-        read_through.add(search)
         if in_progress is not None:
             in_progress.clear()
+        oldest = max((age for age in trace["ages"] if age is not None), default=0.0)
+        if room and oldest * 60 > seconds / 60 + FAST_COPY_TOLERANCE_MINUTES and seconds + room < tpr_seconds:
+            # A card older than the time asked for: LinkedIn handed out a list it had kept, and
+            # what was posted since that copy was made is not in it. Asked once more, with a
+            # number of seconds that the clock never arrives at. Until that list is read to its
+            # end the search does not count as read: cut short here, the next scan begins with it.
+            seconds += room
+            again: Dict[str, Any] = {"main": {}, "ages": [], "minutes": seconds / 60}
+            trace["again"] = again
+            promising = read_list(asked_as(seconds), 0, again["main"], again["ages"], False) or promising
+            if again["main"].get("refused"):
+                trace["how"] = "refused"
+                read_through.add(search)
+                return promising
+            if not again["main"].get("reached_end"):
+                raise _SearchCutShort()
+        trace["how"] = "complete"
+        read_through.add(search)
         if not promising:
             return False
         if chain.next_link()[1] > 0:
@@ -2783,7 +2851,7 @@ def scrape_linkedin_guest_jobs(
             return True
         # Something that may be sent: the Easy Apply query tells whether it can be applied to on
         # LinkedIn itself. When the time runs out before it is answered, it goes out without the mark.
-        for cards in result_pages(term, loc, True, easy_ending, watch_tpr):
+        for cards in result_pages(term, loc, True, easy_ending, asked_as(seconds)):
             for card in cards:
                 parsed = read(card, loc, True)
                 if parsed is None:
@@ -2839,8 +2907,7 @@ def scrape_linkedin_guest_jobs(
     if terms:
         SEARCH_STATS["next_term"] = (first_term + (resume if cut_short else 0)) % len(terms)
     if watching and SEARCH_TRACE:
-        LOG.info("How each search went (%s): %s.", f"the last {recent_seconds // 60} minutes" if watch_tpr != f_tpr else "the whole window",
-                 "; ".join(_search_trace_text(entry) for entry in SEARCH_TRACE))
+        LOG.info("How each search went: %s.", "; ".join(_search_trace_text(entry) for entry in SEARCH_TRACE))
     if cut_short and watching and found_news:
         LOG.info("Search of %s stopped after %d of %d keyword(s) to send what it found; the next scan carries on from there.",
                  ", ".join(locs), terms_done, len(terms))
@@ -3135,7 +3202,8 @@ def collect_jobs(
 
     skip_ids: job ids the caller has already judged; they are dropped before any description is fetched.
     search_options: extra arguments for scrape_linkedin_guest_jobs (empty_pages_to_stop, budget_seconds,
-                    and the fast alert's known_ids, first_term, recent_minutes, in_progress and worth_marking).
+                    and the fast alert's known_ids, first_term, recent_minutes, spread_seconds, in_progress
+                    and worth_marking).
     jd_budget_seconds: longest the job descriptions may take (the fast alert's limit); None = no limit of its own.
     carried: records an earlier call returned without their description. They join this call's records
              (as long as they are still inside the window), so their descriptions are asked for again
@@ -4116,9 +4184,18 @@ FAST_BRAIN_SECONDS = 25.0
 # was read to the end. A pass therefore asks each search for the postings of the last so many
 # minutes only - a list that mostly fits on one page - and reads all of it. A posting can be some
 # minutes old when LinkedIn first shows it, and a scan that is refused may come round to a search
-# only minutes later, so the minutes asked for must be well above both. Measured on a runner, the
-# list of the last 30 minutes was current (cards one minute old) and exact at its edge.
-FAST_WINDOW_MINUTES = 30.0
+# only minutes later, so the minutes asked for must be well above both.
+FAST_WINDOW_MINUTES = 20.0
+# LinkedIn keeps the list it computed for a question and hands that copy out again whenever the
+# same question comes back - to anybody, and for a long time. Measured on runners on 11 December
+# 2026: asked for "the last 1800 seconds", which the watchers had been asking for an hour, a
+# search returned six cards 41 to 60 minutes old; asked at the same moment for the last 2116
+# seconds, which nobody had asked for, it returned the current list, with a posting one minute
+# old. So no two readings ask the same question: the seconds asked for are those of
+# FAST_WINDOW_MINUTES plus one for every minute on the clock, beginning again after this many.
+# With 20 minutes and 1200 seconds the lists are those of the last 20 to 40 minutes, and a number
+# comes round again after 20 hours.
+FAST_WINDOW_SPREAD_SECONDS = 1200
 # The shortest time from the start of one pass to the start of the next, however the pass ended.
 FAST_HURRY_GAP_SECONDS = 30.0
 # An address that LinkedIn refuses is asked more and more slowly, but never so slowly that one
@@ -4419,10 +4496,12 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
         search_options={
             # One empty page ends a search: this scan repeats every two minutes, so it keeps its request count low.
             "empty_pages_to_stop": 1, "budget_seconds": FAST_SEARCH_BUDGET_SECONDS,
-            # The postings of the last half hour, each search's list to its end (see scrape_linkedin_guest_jobs).
+            # The postings of the last 20 to 40 minutes, each search's list to its end, and never
+            # the same question twice (see scrape_linkedin_guest_jobs).
             "known_ids": set(state["decided"]) | seen | carried_ids,
             "first_term": int(watch.get("first_term", 0)),
             "recent_minutes": FAST_WINDOW_MINUTES,
+            "spread_seconds": FAST_WINDOW_SPREAD_SECONDS,
             # ... a list the time ran out on is carried on by the next pass where it stopped.
             "in_progress": watch.setdefault("in_progress", {}),
             # ... and the Easy Apply query is spent only on a posting that could still become an alert.

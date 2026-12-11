@@ -65,16 +65,18 @@ POOL_TEXT = f"""
 class FakeTime:
     """A clock that only moves when the script sleeps, so that waits can be measured exactly."""
 
-    def __init__(self, start=5000.0):
+    def __init__(self, start=5000.0, minute=0):
         self.start = start
+        self.minute = minute   # the minute on the wall when the clock starts, counted as the script counts it
 
     def __enter__(self):
-        self.real = (m.time.monotonic, m.time.sleep, m.random.uniform)
+        self.real = (m.time.monotonic, m.time.sleep, m.random.uniform, m._clock_minute)
         self.now = self.began = self.start
         self.slept = []
         m.time.monotonic = lambda: self.now
         m.time.sleep = self.sleep
         m.random.uniform = lambda low, high: low  # no jitter: every wait is its shortest
+        m._clock_minute = lambda: self.minute + int(self.passed // 60)   # the clock on the wall moves with the made-up one
         return self
 
     def sleep(self, seconds):
@@ -86,7 +88,7 @@ class FakeTime:
         return self.now - self.began
 
     def __exit__(self, *exc):
-        m.time.monotonic, m.time.sleep, m.random.uniform = self.real
+        m.time.monotonic, m.time.sleep, m.random.uniform, m._clock_minute = self.real
 
 
 class FakeResponse:
@@ -505,7 +507,7 @@ check("... something was new, so the Easy Apply query follows and tells Easy App
 check("... every card it showed is remembered, and nothing is left for the next scan",
       len(m.SEARCH_SEEN) == 25 and m.SEARCH_STATS["cut"] == 0 and m.SEARCH_STATS["next_term"] == 0, str(m.SEARCH_STATS))
 check("... and the log says how the search went: the cards of each page, their ages, and what was new",
-      any("How each search went (the last 30 minutes): Python Developer: 3 page(s) [10 10 5], 1-29 min old, 25 new (1 3 4 5 6 7 8 10 ... min old)"
+      any("How each search went: Python Developer: 3 page(s) [10 10 5] for 30 min, 1-29 min old, 25 new (1 3 4 5 6 7 8 10 ... min old)"
           " + 1 for Easy Apply [3]." in line for line in Recorder.lines), str([line for line in Recorder.lines if "How each" in line]))
 known = set(m.SEARCH_SEEN)
 
@@ -712,7 +714,7 @@ with FakeTime() as clock:
     found = fast(known, worth_marking=never, in_progress=note)
     check("... and carries the list on from there: two requests, not three, and the note is done with",
           plan() == [(False, 10), (False, 20)] and len([j for j in found if j["job_id"] not in known]) == 15 and note == {}, f"{plan()} {note}")
-    check("... which the log shows", any("Python Developer: 2 page(s) [10 5] from result 11 on" in line for line in Recorder.lines),
+    check("... which the log shows", any("Python Developer: 2 page(s) [10 5] for 30 min from result 11 on" in line for line in Recorder.lines),
           str([line for line in Recorder.lines if "How each" in line]))
 
 # The time can also run out in the pause between two pages, with no request refused.
@@ -725,7 +727,7 @@ with FakeTime() as clock:
     check("out of time in the pause after a full page: the list does not count as read, and the note says where it stands",
           plan() == [(False, 0)] and len(found) == 10 and {key: note.get(key) for key in ("search", "window", "start")} == {"search": SEARCH, "window": "r1800", "start": 10}
           and m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["next_term"] == 0 and m.SEARCH_STATS["failed"] == 0, f"{plan()} {note} {m.SEARCH_STATS}")
-    check("... which the log shows as cut short", any("Python Developer: 1 page(s) [10]" in line and "cut short" in line for line in Recorder.lines),
+    check("... which the log shows as cut short", any("Python Developer: 1 page(s) [10] for 30 min" in line and "cut short" in line for line in Recorder.lines),
           str([line for line in Recorder.lines if "How each" in line]))
     known = set(m.SEARCH_SEEN)
     Net.calls = []
@@ -773,6 +775,176 @@ check("a page LinkedIn does not answer after all its tries ends that list only: 
       route() == [("A", 0)] + [("A", 10)] * 5 + ALL_PAGES[2:] and len(found) == 40, str(route()))
 check("... the search waits for its next turn: nothing is noted to be carried on, and nothing is left for a scan to follow at once",
       note == {} and m.SEARCH_STATS["cut"] == 0 and m.SEARCH_STATS["failed"] == 1, f"{note} {m.SEARCH_STATS}")
+
+
+# --- 7b. LinkedIn keeps the list it computed for a question: the fast alert never asks the same one twice ---
+class Keeper(Board):
+    """LinkedIn as it was measured on 11 December 2026: the list computed for a question (keyword,
+    seconds asked for, Easy Apply or not) is kept and handed out again whenever that question
+    comes back - its cards older by then, and nothing added. posts: keyword -> [(job id, the
+    minute it was posted on the made-up clock, Easy Apply?)].
+    """
+
+    def __init__(self, posts, clock):
+        super().__init__(posts)
+        self.clock = clock
+        self.kept = {}
+
+    def listed(self, keyword, easy, seconds, at):
+        """The list as LinkedIn computes it at minute `at`."""
+        return [row for row in self.posts.get(keyword, []) if (row[2] or not easy) and 0 <= at - row[1] < seconds / 60]
+
+    def answer(self, proxy, url):
+        if self.refuse(proxy, url):
+            return FakeResponse(429)
+        keyword, easy, start, _ = asked(url)
+        now = self.clock.passed / 60
+        question = (keyword, easy, window(url))
+        if question not in self.kept:
+            self.kept[question] = self.listed(keyword, easy, int(window(url)[1:]), now)
+        return FakeResponse(200, "".join(card(job_id, f"{int(now - posted)} minutes ago") for job_id, posted, _ in self.kept[question][start:start + 10]))
+
+
+def windows():
+    return [window(url) for _, url in Net.calls]
+
+
+def watcher(known, **more):
+    """One search as the watcher makes it: the last 20 minutes and upwards, the seconds following the clock."""
+    return search(known_ids=known, recent_minutes=20, spread_seconds=1200, **more)
+
+
+COMING = {"Python Developer": [(4470005001, -12, False), (4470005002, -3, True), (4470005003, 2.5, False)]}  # the third is posted while watched
+for name, ask, expected in (("the watcher", watcher, (["r1200"], ["r1203"])),
+                            ("a search that repeats its question", lambda known, **more: search(known_ids=known, recent_minutes=20, **more), (["r1200"], ["r1200"]))):
+    with FakeTime() as clock:
+        keeper = Keeper(COMING, clock)
+        setup(keeper.answer)
+        ask(set(), worth_marking=never)
+        first = windows()
+        known = set(m.SEARCH_SEEN)
+        clock.now += 180   # three minutes later
+        Net.calls = []
+        found = ask(known, worth_marking=never)
+        new = {j["job_id"] for j in found if j["job_id"] not in known}
+    if ask is watcher:
+        check("the seconds the watcher asks for follow the clock: three minutes on, three seconds more", (first, windows()) == expected, f"{first} {windows()}")
+        check("... so LinkedIn has to answer afresh, and the posting that came meanwhile is found", new == {"4470005003"}, str(new))
+    else:
+        check("the same question asked again is handed the copy LinkedIn kept: the posting that came meanwhile is not in it "
+              "(which is what LinkedIn does, and why the watcher does not repeat itself)", (first, windows()) == expected and new == set(), f"{windows()} {new}")
+
+# All the pages of one list are asked with the list's own number, and so is its Easy Apply query.
+board = Board({"Python Developer": list(POSTS)})
+setup(board.answer)
+with FakeTime() as clock:
+    found = search(known_ids=set(), recent_minutes=30, spread_seconds=1200, delay=30)
+    check("a list whose reading runs into the next minute keeps its number: every page and the Easy Apply query ask for the same seconds",
+          plan() == WHOLE_LIST + [(True, 0)] and set(windows()) == {"r1800"} and clock.passed > 90 and len(found) == 25, f"{plan()} {windows()} {clock.passed:.0f}s")
+
+# ... and a list the next scan carries on is carried on with the number it was begun with.
+board.refuse = lambda proxy, url: asked(url)[2] >= 10
+note = {}
+setup(board.answer)
+with FakeTime() as clock:
+    search(known_ids=set(), recent_minutes=30, spread_seconds=1200, worth_marking=never, in_progress=note, budget_seconds=20)
+    known = set(m.SEARCH_SEEN)
+    clock.now = clock.began + 70   # the next scan begins a minute later
+    board.refuse = lambda proxy, url: False
+    Net.calls = []
+    found = search(known_ids=known, recent_minutes=30, spread_seconds=1200, worth_marking=never, in_progress=note)
+    check("a list carried on by the next scan is asked for with the number it was begun with, though the clock has moved on",
+          plan() == [(False, 10), (False, 20)] and windows() == ["r1800", "r1800"] and note == {} and len(found) == 15, f"{plan()} {windows()} {note}")
+board.refuse = lambda proxy, url: asked(url)[2] >= 10
+note = {}
+setup(board.answer)
+with FakeTime() as clock:
+    search(known_ids=set(), recent_minutes=30, spread_seconds=1200, worth_marking=never, in_progress=note, budget_seconds=20)
+    clock.now = clock.began + 200   # too long ago to go by
+    board.refuse = lambda proxy, url: False
+    Net.calls = []
+    search(known_ids=set(), recent_minutes=30, spread_seconds=1200, worth_marking=never, in_progress=note)
+    check("... a note too old to go by: the list is read from the top, with the number of the minute it is now",
+          plan() == WHOLE_LIST and set(windows()) == {"r1803"} and note == {}, f"{plan()} {windows()}")
+for name, noted in (("seconds this search never asks for", "r3100"), ("no number of seconds at all", "the last half hour")):
+    note = {"search": SEARCH, "window": noted, "start": 10, "at": 5000.0}
+    setup(board.answer)
+    with FakeTime():
+        search(known_ids=set(), recent_minutes=30, spread_seconds=1200, worth_marking=never, in_progress=note)
+    check(f"... a note with {name} is not gone by", plan() == WHOLE_LIST and set(windows()) == {"r1800"} and note == {}, f"{plan()} {windows()}")
+
+# The numbers begin again after their spread, and stay below the whole window.
+for minute, recent, expected in ((1199, 20, "r2399"), (1200, 20, "r1200"), (2 * 1200 + 7, 20, "r1207"), (599, 50, "r3599"), (600, 50, "r3000")):
+    setup(Board({"Python Developer": [(4470005100, 5, False)]}).answer)
+    with FakeTime(minute=minute):
+        search(known_ids=set(), recent_minutes=recent, spread_seconds=1200, worth_marking=never)
+    check(f"minute {minute} on the clock, {recent} minutes at least: the search asks for {expected[1:]} seconds", windows() == [expected], str(windows()))
+
+# A list with a card older than the time asked for is a copy all the same: asked once more, further on.
+STALE = {"Python Developer": [(4470005201, -30, False), (4470005202, -22, False), (4470005203, -8, False), (4470005204, 2.5, False)]}
+SEEN_BEFORE = {"4470005201", "4470005202", "4470005203"}
+
+
+def kept_copy(clock, made_at=-12, seconds=1203):
+    """A LinkedIn that was asked the watcher's next question twelve minutes before the clock starts, by somebody else."""
+    keeper = Keeper(STALE, clock)
+    keeper.kept[("Python Developer", False, f"r{seconds}")] = keeper.listed("Python Developer", False, seconds, made_at)
+    return keeper
+
+
+with FakeTime() as clock:
+    keeper = kept_copy(clock)
+    setup(keeper.answer)
+    clock.now += 180
+    Recorder.lines.clear()
+    found = watcher(set(SEEN_BEFORE))
+    new = {j["job_id"] for j in found if j["job_id"] not in SEEN_BEFORE}
+    check("handed a copy (a card 33 minutes old in a list of 20): the search is asked once more, with a number the clock never arrives at",
+          windows()[:2] == ["r1203", "r2403"] and plan()[:2] == [(False, 0), (False, 0)], f"{windows()} {plan()}")
+    check("... and that answer holds the posting the copy did not", new == {"4470005204"} and m.SEARCH_STATS["cut"] == 0, f"{new} {m.SEARCH_STATS}")
+    check("... its Easy Apply query asks with the second number too", plan()[2:] == [(True, 0)] and windows()[2:] == ["r2403"], f"{plan()} {windows()}")
+    check("... and the log says what happened",
+          any("Python Developer: 1 page(s) [2] for 20 min, 25-33 min old, A COPY LINKEDIN HAD KEPT; asked again: 1 page(s) [4] for 40 min, 0-33 min old, 1 new (0 min old)" in line
+              for line in Recorder.lines), str([line for line in Recorder.lines if "How each" in line]))
+with FakeTime() as clock:
+    keeper = kept_copy(clock, made_at=1, seconds=1203)   # a copy two minutes old: its oldest card is 22 minutes old by now
+    keeper.posts = {"Python Developer": [(4470005211, -19, False), (4470005212, -8, False)]}
+    keeper.kept[("Python Developer", False, "r1203")] = keeper.listed("Python Developer", False, 1203, 1)
+    setup(keeper.answer)
+    clock.now += 180
+    watcher(set(), worth_marking=never)
+    check("a card two minutes over the time asked for is no proof of a copy: the search is not asked twice", windows() == ["r1203"], str(windows()))
+with FakeTime() as clock:
+    keeper = kept_copy(clock, seconds=1200)
+    setup(keeper.answer)
+    found = search(known_ids=set(SEEN_BEFORE), recent_minutes=20, worth_marking=never)
+    check("a search that has only the one number is not asked twice either", windows() == ["r1200"] and len(found) == 2, str(windows()))
+with FakeTime() as clock:
+    keeper = kept_copy(clock)
+    keeper.refuse = lambda proxy, url: window(url) == "r2403"
+    setup(keeper.answer)
+    clock.now += 180
+    found = watcher(set(), worth_marking=never, budget_seconds=600)
+    check("the second asking is refused through all its tries: what the copy showed is kept, and the search waits for its next turn",
+          len(found) == 2 and windows()[0] == "r1203" and set(windows()[1:]) == {"r2403"} and m.SEARCH_STATS["cut"] == 0 and m.SEARCH_STATS["failed"] == 1,
+          f"{len(found)} {windows()} {m.SEARCH_STATS}")
+with FakeTime() as clock:
+    keeper = kept_copy(clock)
+    keeper.refuse = lambda proxy, url: window(url) == "r2403"
+    setup(keeper.answer)
+    clock.now += 180
+    found = watcher(set(), worth_marking=never, budget_seconds=10)
+    check("the time runs out on the second asking: the search does not count as read, and the next scan begins with it",
+          len(found) == 2 and m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["next_term"] == 0, f"{len(found)} {m.SEARCH_STATS}")
+with FakeTime() as clock:
+    keeper = kept_copy(clock)
+    keeper.posts = {"Python Developer": STALE["Python Developer"] + [(4470005300 + n, -10, False) for n in range(12)]}   # the current list fills a page
+    setup(keeper.answer)
+    clock.now += 180
+    found = watcher(set(), worth_marking=never, delay=2, budget_seconds=4)
+    check("... also when it runs out in the pause after a full page of the second asking, with nothing refused",
+          windows() == ["r1203", "r2403"] and len(found) == 10 and m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["failed"] == 0, f"{windows()} {len(found)} {m.SEARCH_STATS}")
+check("the minute the numbers follow is the one on the clock", abs(m._clock_minute() - int(time.time() // 60)) <= 1 and isinstance(m._clock_minute(), int))
 
 
 # Made-up histories of a watcher: postings arrive anywhere in the lists, LinkedIn refuses now and

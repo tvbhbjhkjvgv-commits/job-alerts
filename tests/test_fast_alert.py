@@ -291,8 +291,13 @@ check("each scan may search for a minute and fetch descriptions for half a minut
 slowest_scan = m.FAST_SEARCH_BUDGET_SECONDS + m.FAST_JD_BUDGET_SECONDS + m.FAST_BRAIN_SECONDS
 check("the limits add up to five minutes: one interval to wait for the next scan, plus the slowest scan there can be (timed in test_alert_delay.py)",
       "INTERVAL_MINUTES: '2'" in WORKFLOW and slowest_scan <= 120 and 2 * 60 + slowest_scan <= 5 * 60, str(slowest_scan))
-check("every scan asks each search for the postings of the last half hour only: a list short enough to be read to its end",
-      all(o["recent_minutes"] == m.FAST_WINDOW_MINUTES == 30 for o in options) and all(s["hours"] == 1.0 for s in scans))
+check("every scan asks each search for the postings of the last 20 minutes and upwards only: a list short enough to be read to its end",
+      all(o["recent_minutes"] == m.FAST_WINDOW_MINUTES == 20 for o in options) and all(s["hours"] == 1.0 for s in scans))
+check("... with a number of seconds that follows the clock, so that LinkedIn is never asked the same question twice and cannot hand out a copy it kept",
+      all(o["spread_seconds"] == m.FAST_WINDOW_SPREAD_SECONDS == 1200 for o in options))
+check("... the numbers stay below the hour the watcher looks at, and so does the number a search is asked once more with after a copy",
+      m.FAST_WINDOW_MINUTES * 60 + 2 * m.FAST_WINDOW_SPREAD_SECONDS <= 3600 and m.FAST_COPY_TOLERANCE_MINUTES >= 2,
+      f"{m.FAST_WINDOW_MINUTES} {m.FAST_WINDOW_SPREAD_SECONDS}")
 check("a scan is told which cards the earlier scans dealt with", "990" in options[1]["known_ids"] and {"990", "991", "992"} <= options[3]["known_ids"],
       str(sorted(options[3]["known_ids"]))[-80:])
 check("... and the note of a list that could not be finished is the same one from scan to scan",
