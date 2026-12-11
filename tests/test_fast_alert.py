@@ -291,15 +291,19 @@ check("each scan may search for a minute and fetch descriptions for half a minut
 slowest_scan = m.FAST_SEARCH_BUDGET_SECONDS + m.FAST_JD_BUDGET_SECONDS + m.FAST_BRAIN_SECONDS
 check("the limits add up to five minutes: one interval to wait for the next scan, plus the slowest scan there can be (timed in test_alert_delay.py)",
       "INTERVAL_MINUTES: '2'" in WORKFLOW and slowest_scan <= 120 and 2 * 60 + slowest_scan <= 5 * 60, str(slowest_scan))
-turns = [sorted(o["read_in_full"]) for o in options]
-check("every keyword is read in full once in five scans, and no scan carries more than its share of them",
-      sorted(term for turn in turns[:5] for term in turn) == sorted(m.SEARCH_TERMS) and turns[5] == turns[0]
-      and max(len(turn) for turn in turns) <= -(-len(m.SEARCH_TERMS) // m.FAST_FULL_SEARCH_EVERY), str(turns))
-check("no search ends before it has reached postings a quarter of an hour old",
-      all(o["look_back_hours"] == m.FAST_LOOK_BACK_MINUTES / 60 == 0.25 for o in options))
-check("a scan is told which cards the earlier scans dealt with", "990" in options[1]["known_ids"] and {"990", "991", "992"} <= options[3]["known_ids"]
-      and options[0]["caught_up"] is options[6]["caught_up"], str(sorted(options[3]["known_ids"]))[-80:])
-check("... and the queue of full readings is the same one from scan to scan", options[0]["full_due"] is options[6]["full_due"] and options[0]["full_due"] == [])
+check("every scan asks each search for the postings of the last half hour only: a list short enough to be read to its end",
+      all(o["recent_minutes"] == m.FAST_WINDOW_MINUTES == 30 for o in options) and all(s["hours"] == 1.0 for s in scans))
+check("a scan is told which cards the earlier scans dealt with", "990" in options[1]["known_ids"] and {"990", "991", "992"} <= options[3]["known_ids"],
+      str(sorted(options[3]["known_ids"]))[-80:])
+check("... and the note of a list that could not be finished is the same one from scan to scan",
+      options[0]["in_progress"] is options[6]["in_progress"] and options[0]["in_progress"] == {})
+worth = options[0]["worth_marking"]
+check("... and the Easy Apply query is kept for a posting that could still become an alert: its title and its place must fit",
+      worth(job(1)) is True and worth(job(1, title="Java Developer")) is False and worth(job(1, location="Pune, Maharashtra, India")) is False,
+      f"{worth(job(1))} {worth(job(1, title='Java Developer'))} {worth(job(1, location='Pune, Maharashtra, India'))}")
+check("... a card as the search hands it over (no description yet) can be judged that way",
+      worth({"job_id": "5", "title": "Python Developer", "company": "Acme", "location": "Hyderabad, Telangana, India", "description": "",
+             "workplace_type": "Not specified"}) is True)
 check("... and to start with the keyword the scan before it did not reach", [o["first_term"] for o in options] == [0, 1, 2, 3, 4, 5, 6], str([o["first_term"] for o in options]))
 check("the watcher takes the proxy kept for fast alerts", m.PROXY_FAST_JOB is True)
 

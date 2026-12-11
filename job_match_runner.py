@@ -25,7 +25,7 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Sequence, Set, Tuple
 from urllib.parse import quote as url_quote, quote_plus, unquote, urlparse, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -2307,6 +2307,14 @@ SEARCH_STATS: Dict[str, int] = {"pages": 0, "failed": 0, "next_term": 0, "cut": 
 SEARCH_SEEN: Set[str] = set()
 # How each search of the fast alert's last scan went, for the log: one entry per search.
 SEARCH_TRACE: List[Dict[str, Any]] = []
+# A result page of LinkedIn's guest search holds this many cards; one that holds fewer is the last of its list.
+LINKEDIN_PAGE_CARDS = 10
+# The fast alert reads no list further than this many pages. The few minutes it asks for cannot
+# hold that many postings; a list that goes on regardless is not what was asked for.
+FAST_LIST_MAX_PAGES = 10
+# A list that the fast alert could not finish is carried on by the next scan where it stopped,
+# if that scan asks within this many seconds. After that the list has moved on too far.
+FAST_RESUME_SECONDS = 120.0
 
 
 _JOB_URN_RE = re.compile(r"jobPosting:(\d{6,20})")
@@ -2479,39 +2487,38 @@ def _card_record(
     return job_id, age, rec
 
 
-def _newest_first(ages: Sequence[float | None]) -> bool:
-    """The cards of a page run from the newest posting to the oldest, so LinkedIn did sort it by date."""
-    if not ages or any(age is None for age in ages):
-        return False
-    step = 1.0 / 60  # two cards of the same minute may stand either way round
-    return ages[-1] >= ages[0] and all(later >= earlier - step for earlier, later in zip(ages, ages[1:]))
-
-
-def _why_read_on(may_stop: bool, was_caught_up: bool, news: int, ages: Sequence[float | None], look_back: float) -> str:
-    """For the log: why a search of the fast alert did not end at the page it had just read."""
-    if not may_stop:
-        return "its turn to be read in full" if was_caught_up else "not caught up"
-    if news:
-        return f"{news} card(s) not shown before"
-    if not _newest_first(ages):
-        minutes = " ".join("?" if age is None else str(round(age * 60)) for age in ages)
-        return f"page not in order of age (minutes: {minutes})" if ages else "no card on the page could be read"
-    return f"page reaches back {round(ages[-1] * 60)} min, less than the look-back"
+def _minutes_text(ages: Sequence[float | None], most: int = 8) -> str:
+    """Ages (in hours) as minutes for the log, youngest first: "9 14 27"."""
+    minutes = sorted(round(age * 60) for age in ages if age is not None)
+    return " ".join(str(value) for value in minutes[:most]) + (" ..." if len(minutes) > most else "")
 
 
 def _search_trace_text(entry: Dict[str, Any]) -> str:
-    """One search of the fast alert as the log shows it."""
-    asked = entry["main"].get("asked", 0)
-    easy = entry["easy"].get("asked", 0)
-    how = entry["how"]
-    if how == "complete":
-        how = f"read on: {entry['why']}" if entry["why"] else "ended at its newest page"
-    elif entry["why"]:
-        how = f"{how} ({entry['why']})"
-    cards = " ".join(entry["main"].get("cards", []))                 # how many cards each page held
-    easy_cards = " ".join(entry["easy"].get("cards", []))
-    easy_text = f" + {easy} for Easy Apply [{easy_cards}]" if easy else ""
-    return f"{entry['term']}: {asked} page(s) [{cards}]{easy_text}, {how}"
+    """One search of the fast alert as the log shows it.
+
+    "Python Developer: 1 page(s) [7], 9-28 min old, 2 new (9 14 min old) + 1 for Easy Apply [3]":
+    the cards each page held, the youngest and the oldest card of the list, and the age of every
+    posting the watcher had not seen before. A list whose youngest card is older than the minutes
+    asked for was answered by a server of LinkedIn's that is behind.
+    """
+    main, easy = entry["main"], entry["easy"]
+    text = f"{entry['term']}: {main.get('asked', 0)} page(s) [{' '.join(main.get('cards', []))}]"
+    if entry.get("from"):
+        text += f" from result {entry['from'] + 1} on"
+    ages = [age for age in entry.get("ages", []) if age is not None]
+    if ages:
+        text += f", {round(min(ages) * 60)}-{round(max(ages) * 60)} min old"
+    if entry.get("new"):
+        text += f", {len(entry['new'])} new ({_minutes_text(entry['new'])} min old)"
+    if easy.get("asked"):
+        text += f" + {easy['asked']} for Easy Apply [{' '.join(easy.get('cards', []))}]"
+    if entry.get("easy_left_out"):
+        text += ", no Easy Apply query (the address is resting)"
+    if main.get("capped"):
+        text += ", STOPPED AT ITS PAGE LIMIT (the list did not end)"
+    if entry["how"] != "complete":
+        text += f", {entry['how']}"
+    return text
 
 
 def scrape_linkedin_guest_jobs(
@@ -2524,11 +2531,10 @@ def scrape_linkedin_guest_jobs(
     empty_pages_to_stop: int = 2,
     budget_seconds: float | None = None,
     known_ids: Set[str] | None = None,
-    caught_up: Dict[str, Set[str]] | None = None,
-    read_in_full: Set[str] | None = None,
     first_term: int = 0,
-    look_back_hours: float = 0.0,
-    full_due: List[str] | None = None,
+    recent_minutes: float = 0.0,
+    in_progress: Dict[str, Any] | None = None,
+    worth_marking: Callable[[Dict[str, Any]], bool] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Direct live guest-endpoint scraper for LinkedIn jobs.
@@ -2541,32 +2547,29 @@ def scrape_linkedin_guest_jobs(
     The hourly report reads every result page of every search, Easy Apply first.
 
     The fast alert searches the same place every couple of minutes and hands over known_ids, the
-    cards it has already dealt with. Its searches ask for the newest postings first, and:
-      - the second query, which only tells Easy Apply apart, is made for a search that returned a
-        posting not in known_ids, and skipped otherwise;
-      - a search ends at the first page on which it shows nothing it has not shown before, when
-        all of this is true: the search is in caught_up, it is not being read in full, and
-        LinkedIn really sorted that page by date. caught_up is the watcher's record of the searches
-        ("keyword|place") that have been read to their end, each with the cards its complete
-        readings have shown; it is added to here. What the search itself has shown is what counts,
-        not what the watcher knows: a posting known from another keyword's search can stand above
-        one that is not. Only a complete reading adds to the record. One that was refused or ran
-        out of time leaves it as it was, so the next reading starts at the top again and reads
-        down to the part shown before: nothing in between is skipped, and nothing is read twice
-        that need not be (a refused scan must not make the next one ask for more).
-      - read_in_full names the keywords whose turn it is to be read in full anyway. They wait in
-        full_due, the watcher's queue, and one search is read in full per scan, so that no scan
-        carries more than its share; a reading that was not completed stays first in the queue.
-        Without a queue (full_due is None) every keyword in read_in_full is read in full at once.
-      - nor does a search end before it has reached postings look_back_hours old: a posting that
-        LinkedIn shows late stands among older ones, not at the top.
-      - every search is first asked for its newest page, beginning with keyword number first_term:
-        whatever was posted since the last scan stands there, and a search that can end early is
-        finished by it when nothing is new. What is left of the time goes to the deeper pages:
-        first the searches that hold something new (their second query marks it Easy Apply; when
-        the time runs out before that, it goes out without the mark), then the others that can
-        end early, the full readings last. When the time runs out, the next search begins where
-        this one stopped (SEARCH_STATS["next_term"]), so each gets its turn.
+    cards it has already dealt with. LinkedIn's result pages are not in order of age (not even when
+    asked for the newest first), and the same search does not always return the same list, so no
+    page says anything about the next one: a new posting can stand anywhere. A search can therefore
+    only be relied on when its list was read to the end, and the fast alert keeps that list short:
+      - each search asks only for the postings of the last recent_minutes (0: the whole window)
+        and reads that list to its end. A page with fewer than LINKEDIN_PAGE_CARDS cards is the
+        last one, so a list that fits on one page costs one request.
+      - the searches are read one after the other, beginning with keyword number first_term. When
+        the time runs out, the next scan begins with the keyword this one stopped at
+        (SEARCH_STATS["next_term"]), so each gets its turn however few requests a scan is allowed.
+      - a list that the time ran out on in the middle is carried on by the next scan at the page it
+        had reached, not from the top again: in_progress, the watcher's note of the list being
+        read (the search, its window and the next result), is kept up here. It is used only when
+        the next scan follows within FAST_RESUME_SECONDS, because the list moves on meanwhile.
+        A page that LinkedIn did not answer after all its tries ends the reading of that list;
+        the search waits for its next turn, so that one search cannot hold up the others.
+      - the second query, which only tells Easy Apply apart, costs a request. It is made right
+        after a list that showed a posting which is not in known_ids and which worth_marking
+        (when given) says could still become an alert; for any other new card it is skipped.
+        It is also skipped while every address is resting after a refusal: the request would
+        have to wait, and the alert is worth more than its mark.
+      - a scan that found such a posting ends its search there, so that the posting is judged and
+        sent at once instead of waiting for the other searches; the next scan carries on with them.
       - the wait after a refusal starts short (the whole search has a minute) and doubles while
         the same address goes on being refused, whichever page is asked for; a Retry-After of up
         to a minute is obeyed. Once the address is answered again it is asked at that slower pace,
@@ -2587,17 +2590,19 @@ def scrape_linkedin_guest_jobs(
     watching = known_ids is not None
     # The fast alert: short waits, growing while a link goes on being refused, and a Retry-After of
     # up to a minute obeyed as LinkedIn states it (the link then rests into the next pass). However
-    # often it is refused, a link is not asked so slowly that the newest pages of all the searches
-    # could no longer be read in FAST_ROUND_SECONDS: with five searches, every 16 seconds at least.
+    # often it is refused, a link is not asked so slowly that one request for each search could no
+    # longer be made in FAST_ROUND_SECONDS: with five searches, every 16 seconds at least.
     slowest = min(24.0, max(8.0, FAST_ROUND_SECONDS / max(1, len(terms) * len(locs))))
     backoff = LinkedInBackoff(max_delay=slowest, max_retry_after=60.0) if watching else LinkedInBackoff()
-    look_back = max(0.0, float(look_back_hours))
     first_term = first_term % len(terms) if terms else 0
     terms = terms[first_term:] + terms[:first_term]
 
     # Calculate dynamic f_TPR
     tpr_seconds = max(3600, int(float(hours) * 3600))
     f_tpr = f"r{tpr_seconds}"
+    # The fast alert asks for the last recent_minutes only - never for more than the whole window.
+    recent_seconds = int(round(max(0.0, float(recent_minutes)) * 60))
+    watch_tpr = f"r{recent_seconds}" if watching and 0 < recent_seconds < tpr_seconds else f_tpr
 
     # Allow scraping as many fresh jobs as possible (up to 100 per term)
     per_term_cap = target_count if target_count > 0 else 100
@@ -2607,7 +2612,7 @@ def scrape_linkedin_guest_jobs(
 
     LOG.info(
         "Starting LinkedIn live guest scraping: %d keywords, %d locations, window=%.1fh (f_TPR=%s)",
-        len(terms), len(locs), hours, f_tpr,
+        len(terms), len(locs), hours, watch_tpr,
     )
 
     # Two passes per search: Easy Apply jobs first (so they can be labelled), then everything else.
@@ -2623,20 +2628,23 @@ def scrape_linkedin_guest_jobs(
     search_deadline = time.monotonic() + (budget_seconds or _search_budget_seconds())
     empty_pages_to_stop = max(1, int(empty_pages_to_stop))
 
-    def result_pages(term: str, loc: str, easy: bool, ending: Dict[str, bool] | None = None):
-        """The result pages of one query, each as its list of cards, until the empty page or the time limit.
+    def result_pages(term: str, loc: str, easy: bool, ending: Dict[str, Any] | None = None,
+                     window: str | None = None, start: int = 0):
+        """The result pages of one query, each as its list of cards, until the list ends or the time limit.
 
+        window: the f_TPR to ask with (default: the whole window). start: the first result to ask for.
         ending (when given) is told how the query went: "refused" - a page was not answered;
-        "reached_end" - the pages ran out, which is the only ending that is not the time limit.
+        "reached_end" - the pages ran out, which is the only ending that is not the time limit;
+        "next" - the result the next page would begin with; "asked" and "cards" - the requests made
+        and how many cards each page held.
         """
         ending = {} if ending is None else ending
         what = f"{term} ({'Easy Apply' if easy else 'Normal Apply'})"
-        start = 0
         consecutive_empty = 0
         while consecutive_empty < empty_pages_to_stop and time.monotonic() <= search_deadline:
             if watching:
                 chain.refusals = 0  # each page has its own tries; the time limit ends a search that is refused
-            resp = _get_search_page(chain, _search_url(term, loc, f_tpr, easy, start, watching), backoff, search_deadline, what,
+            resp = _get_search_page(chain, _search_url(term, loc, window or f_tpr, easy, start, watching), backoff, search_deadline, what,
                                     by_streak=watching)
             ending["asked"] = ending.get("asked", 0) + 1
             if resp is None:
@@ -2646,14 +2654,24 @@ def scrape_linkedin_guest_jobs(
             if not cards:
                 consecutive_empty += 1
                 ending["reached_end"] = consecutive_empty >= empty_pages_to_stop
-                start += 10
+                start += LINKEDIN_PAGE_CARDS
                 continue
             consecutive_empty = 0
-            start += max(len(cards), 10)
+            start += max(len(cards), LINKEDIN_PAGE_CARDS)
+            ending["next"] = start
+            # The fast alert does not ask for the page after one that was not full: there is none.
+            # Nor does it follow a list without end, which the minutes asked for cannot produce
+            # (counted from the top of the list, so that carrying it on from scan to scan ends too).
+            last = watching and (len(cards) < LINKEDIN_PAGE_CARDS or start >= FAST_LIST_MAX_PAGES * LINKEDIN_PAGE_CARDS)
+            if last:
+                ending["reached_end"] = True
+                ending["capped"] = len(cards) >= LINKEDIN_PAGE_CARDS
             # The pause comes before the cards are handed on, so that it is kept between two
-            # requests even when the reader of this page decides that it was the last one.
+            # requests even when this page was the last one of its list.
             time.sleep(delay + random.uniform(0.4, 0.9))
             yield cards
+            if last:
+                return
 
     def read(card: Any, loc: str, easy: bool) -> Tuple[str, float | None, Dict[str, Any] | None] | None:
         is_remote_loc = loc.strip().lower() == "remote"
@@ -2686,101 +2704,100 @@ def scrape_linkedin_guest_jobs(
                 if mode_jobs >= mode_cap:
                     break
 
-    in_full: Set[str] = set()    # the searches read in full by this scan although they are caught up
-    full_done: Set[str] = set()  # the searches of this scan that were read to their end from the top
+    read_through: Set[str] = set()  # the searches of this scan whose list was read to its end, or given up as refused
 
-    def can_end_early(term: str, loc: str) -> bool:
-        return caught_up is not None and f"{term}|{loc}" in caught_up and f"{term}|{loc}" not in in_full
+    def keep(parsed: Tuple[str, float | None, Dict[str, Any] | None]) -> Dict[str, Any] | None:
+        """Take one card of the fast alert's search in. Returns its record when this scan had not met it before."""
+        job_id, _, rec = parsed
+        SEARCH_SEEN.add(job_id)
+        if job_id in seen_ids:
+            return None
+        seen_ids.add(job_id)
+        if rec is None:
+            return None
+        collected.append(rec)
+        by_id[job_id] = rec
+        return rec
 
-    def newest_only(term: str, loc: str):
-        """The fast alert's search: the newest postings first, and no further than they are new.
+    def may_become_an_alert(rec: Dict[str, Any]) -> bool:
+        if worth_marking is None:
+            return True
+        try:
+            return bool(worth_marking(rec))
+        except Exception as err:
+            LOG.debug("worth_marking failed for %s: %s", rec.get("job_id"), type(err).__name__)
+            return True
 
-        A generator: it hands back (True) after each page of the list that another page follows,
-        so that the caller can ask every search for its first page before any for its second.
+    def watch_search(term: str, loc: str) -> bool:
+        """The fast alert's reading of one search: the short list, to its end.
+
+        Returns True when it showed a posting the watcher did not know and that could become an
+        alert. Raises _SearchCutShort when the time ran out; in_progress then says where the next
+        scan carries on.
         """
         search = f"{term}|{loc}"
-        may_stop = can_end_early(term, loc)
-        shown: Set[str] = set((caught_up or {}).get(search, ()))  # the cards this search has shown before
-        showing: Set[str] = set()                                 # ... and the ones it shows now
-        fresh = 0   # postings of this search that the watcher has not dealt with before
-        kept = 0
+        begin = 0
+        if in_progress:
+            if (in_progress.get("search") == search and in_progress.get("window") == watch_tpr
+                    and 0.0 <= time.monotonic() - float(in_progress.get("at", 0.0)) <= FAST_RESUME_SECONDS):
+                begin = max(0, int(in_progress.get("start", 0)))
+            else:
+                in_progress.clear()  # another search's note, or one too old to go by: this list is read from the top
         ending: Dict[str, Any] = {}
         easy_ending: Dict[str, Any] = {}
-        complete = False
-        trace = {"term": term, "main": ending, "easy": easy_ending, "why": "", "how": "not begun"}
+        trace: Dict[str, Any] = {"term": term, "main": ending, "easy": easy_ending, "from": begin, "ages": [], "new": [], "how": "cut short"}
         SEARCH_TRACE.append(trace)
-        try:
-            for cards in result_pages(term, loc, False, ending):
-                ages: List[float | None] = []
-                news = 0
-                for card in cards:
-                    parsed = read(card, loc, False)
-                    if parsed is None:
-                        continue
-                    job_id, age, rec = parsed
-                    SEARCH_SEEN.add(job_id)
-                    showing.add(job_id)
-                    ages.append(age)
-                    if rec is not None and job_id not in shown:
-                        news += 1
-                    if job_id in seen_ids:
-                        continue
-                    seen_ids.add(job_id)
-                    if rec is None:
-                        continue
-                    collected.append(rec)
-                    by_id[job_id] = rec
-                    kept += 1
-                    if job_id not in known_ids:
-                        fresh += 1
-                if kept >= per_term_cap:
-                    break
-                if may_stop and not news and _newest_first(ages) and ages[-1] >= look_back:
-                    complete = True
-                    break
-                if not trace["why"]:
-                    trace["why"] = _why_read_on(may_stop, search in (caught_up or {}), news, ages, look_back)
-                yield "news" if fresh else "more"
-            complete = (complete or ending.get("reached_end", False)) and not ending.get("refused", False)
-        finally:
-            trace["how"] = "complete" if complete else "refused" if ending.get("refused") else "cut short"
-            # Only a complete reading adds to the record. When the time ran out in the middle
-            # (_SearchCutShort), the caller closed this search before its last page (GeneratorExit)
-            # or a page was refused, the record stays as it was (see the docstring).
-            if caught_up is not None and complete:
-                caught_up[search] = shown | showing
-            if complete and not may_stop:
-                full_done.add(search)
-        if not fresh:
-            return
-        # Something new: the Easy Apply query tells which of it can be applied to on LinkedIn itself.
-        for cards in result_pages(term, loc, True, easy_ending):
-            ages = []
-            news = 0
+        promising = False
+        for cards in result_pages(term, loc, False, ending, watch_tpr, begin):
+            for card in cards:
+                parsed = read(card, loc, False)
+                if parsed is None:
+                    continue
+                trace["ages"].append(parsed[1])
+                rec = keep(parsed)
+                if rec is not None and parsed[0] not in known_ids:
+                    trace["new"].append(parsed[1])
+                    promising = promising or may_become_an_alert(rec)
+            if in_progress is not None and not ending.get("reached_end"):
+                in_progress.update(search=search, window=watch_tpr, start=ending["next"], at=time.monotonic())
+        if ending.get("refused"):
+            # LinkedIn did not answer a page after all its tries: the reading is given up, and the
+            # search waits for its next turn. What the pages before it showed is kept.
+            trace["how"] = "refused"
+            read_through.add(search)
+            if in_progress is not None:
+                in_progress.clear()
+            return promising
+        if not ending.get("reached_end"):
+            raise _SearchCutShort()  # the time ran out between two pages
+        trace["how"] = "complete"
+        read_through.add(search)
+        if in_progress is not None:
+            in_progress.clear()
+        if not promising:
+            return False
+        if chain.next_link()[1] > 0:
+            # LinkedIn is limiting this job's addresses: the second query would first have to wait
+            # for one of them. The posting is not held up for its mark.
+            trace["easy_left_out"] = True
+            return True
+        # Something that may be sent: the Easy Apply query tells whether it can be applied to on
+        # LinkedIn itself. When the time runs out before it is answered, it goes out without the mark.
+        for cards in result_pages(term, loc, True, easy_ending, watch_tpr):
             for card in cards:
                 parsed = read(card, loc, True)
                 if parsed is None:
                     continue
-                job_id, age, rec = parsed
-                SEARCH_SEEN.add(job_id)
-                ages.append(age)
-                if rec is not None and job_id not in shown:
-                    news += 1
-                if job_id in by_id:
-                    by_id[job_id]["is_easy_apply"] = True
-                    by_id[job_id]["apply_type"] = "⚡ Easy Apply"
-                elif job_id not in seen_ids:
-                    seen_ids.add(job_id)
-                    if rec is not None:  # posted between the two queries
-                        collected.append(rec)
-                        by_id[job_id] = rec
-            # What is new stands at the top of this list too - but only when the list above was
-            # read from the top down to the part shown before. After a full reading, read this in full.
-            if may_stop and not news and _newest_first(ages) and ages[-1] >= look_back:
-                break
+                if parsed[0] in by_id:
+                    by_id[parsed[0]]["is_easy_apply"] = True
+                    by_id[parsed[0]]["apply_type"] = "⚡ Easy Apply"
+                else:
+                    keep(parsed)  # posted between the two queries
+        return True
 
     terms_done = 0
     cut_short = False
+    found_news = False
     resume = 0  # the place in `terms` of the keyword the next search should begin with
     if not watching:
         try:
@@ -2797,80 +2814,37 @@ def scrape_linkedin_guest_jobs(
         except _SearchCutShort:
             cut_short = True
     else:
-        # The fast alert. `place` is a keyword's place in `terms`; a keyword has one search per location.
+        # The fast alert: one search after the other, each list to its end (see the docstring).
         SEARCH_TRACE.clear()
-        due = full_due if full_due is not None else []
-        for term in terms:
-            for loc in locs:
-                if term in (read_in_full or ()) and f"{term}|{loc}" not in due:
-                    due.append(f"{term}|{loc}")
-        in_full.update(due if full_due is None else due[:1])
-        quick = {place for place, term in enumerate(terms) if all(can_end_early(term, loc) for loc in locs)}
-        searches = [(place, newest_only(term, loc)) for place, term in enumerate(terms) for loc in locs]
-        unfinished = {place: len(locs) for place in range(len(terms))}
-        deeper: List[Tuple[int, Any]] = []
-        with_news: Set[int] = set()
-        begun: Set[int] = set()
-        first_pages_read = False
-        at = 0
-
-        def ended(place: int) -> None:
-            """One search of this keyword has ended - by its list, unless the clock says otherwise."""
-            if time.monotonic() > search_deadline:
-                raise _SearchCutShort()
-            unfinished[place] -= 1
-
+        searches = [(place, term, loc) for place, term in enumerate(terms) for loc in locs]
         try:
-            # First the newest page of every search: what was posted since the last scan stands on it.
-            for place, search in searches:
-                at = place
+            for _, term, loc in searches:
                 if time.monotonic() > search_deadline:
                     raise _SearchCutShort()
-                step = next(search, None)
-                if step is None:
-                    ended(place)
-                else:
-                    deeper.append((place, search))
-                    if step == "news":
-                        with_news.add(place)
-            first_pages_read = True
-            # Then the rest of each. First the searches that hold something new, so that it goes out
-            # with its Easy Apply mark; then those that can end early; the full readings last.
-            deeper.sort(key=lambda entry: (entry[0] not in with_news, entry[0] not in quick))
-            for place, search in deeper:
-                begun.add(place)
-                if time.monotonic() > search_deadline:
-                    raise _SearchCutShort()
-                for _ in search:
-                    pass
-                ended(place)
+                if watch_search(term, loc):
+                    found_news = True
+                    break
         except _SearchCutShort:
             cut_short = True
-        finally:
-            for _, search in searches:
-                search.close()  # a search stopped before its last page is not caught up (see newest_only)
-        terms_done = sum(1 for left in unfinished.values() if not left)
-        # A full reading that was completed leaves the queue; one that was not stays first in it.
-        due[:] = [search for search in due if search not in full_done]
-        if not first_pages_read:
-            resume = at  # the keyword whose newest page was not read
-        else:
-            # Among the full readings, the next search begins with the keyword after the one that
-            # was cut, or with the first one this search never reached.
-            waiting: List[int] = []
-            for place, _ in deeper:
-                if unfinished[place] and place not in quick and place not in waiting:
-                    waiting.append(place)
-            if waiting:
-                resume = waiting[1 if waiting[0] in begun and len(waiting) > 1 else 0]
-    cut_short = cut_short or time.monotonic() > search_deadline
+        unread = [place for place, term, loc in searches if f"{term}|{loc}" not in read_through]
+        terms_done = len(terms) - len(set(unread))
+        # Cut short means: something is left for the next scan, which then follows at once. That
+        # is also so when this scan stopped to send what it found.
+        cut_short = bool(unread)
+        resume = unread[0] if unread else 0
+    if not watching:
+        cut_short = cut_short or time.monotonic() > search_deadline
 
     SEARCH_STATS["cut"] = int(cut_short)
     if terms:
         SEARCH_STATS["next_term"] = (first_term + (resume if cut_short else 0)) % len(terms)
     if watching and SEARCH_TRACE:
-        LOG.info("How each search went: %s.", "; ".join(_search_trace_text(entry) for entry in SEARCH_TRACE))
-    if cut_short and watching:
+        LOG.info("How each search went (%s): %s.", f"the last {recent_seconds // 60} minutes" if watch_tpr != f_tpr else "the whole window",
+                 "; ".join(_search_trace_text(entry) for entry in SEARCH_TRACE))
+    if cut_short and watching and found_news:
+        LOG.info("Search of %s stopped after %d of %d keyword(s) to send what it found; the next scan carries on from there.",
+                 ", ".join(locs), terms_done, len(terms))
+    elif cut_short and watching:
         LOG.warning("Search of %s ran out of time after %d of %d keyword(s); the next scan carries on from there.",
                     ", ".join(locs), terms_done, len(terms))
     elif cut_short:
@@ -3161,7 +3135,7 @@ def collect_jobs(
 
     skip_ids: job ids the caller has already judged; they are dropped before any description is fetched.
     search_options: extra arguments for scrape_linkedin_guest_jobs (empty_pages_to_stop, budget_seconds,
-                    and the fast alert's known_ids, caught_up, read_in_full and first_term).
+                    and the fast alert's known_ids, first_term, recent_minutes, in_progress and worth_marking).
     jd_budget_seconds: longest the job descriptions may take (the fast alert's limit); None = no limit of its own.
     carried: records an earlier call returned without their description. They join this call's records
              (as long as they are still inside the window), so their descriptions are asked for again
@@ -4138,17 +4112,17 @@ FAST_SEARCH_BUDGET_SECONDS = 60.0
 FAST_JD_BUDGET_SECONDS = 30.0
 # Longest one pass may wait for the AI reader; after that the built-in rules judge alone.
 FAST_BRAIN_SECONDS = 25.0
-# A pass stops reading a search at the first result page with nothing new on it. To catch a posting
-# that LinkedIn listed out of order, every keyword is still read in full on every fifth pass - not
-# all keywords on the same pass, but each on its own, so that no pass carries the whole load.
-FAST_FULL_SEARCH_EVERY = 5
-# ... and a search does not end before it has reached postings this old, even when nothing on the
-# page is new: a posting that LinkedIn shows late, among older ones, is then still found at once.
-FAST_LOOK_BACK_MINUTES = 15.0
+# LinkedIn's result pages are not in order of age, so a search can only be relied on when its list
+# was read to the end. A pass therefore asks each search for the postings of the last so many
+# minutes only - a list that mostly fits on one page - and reads all of it. A posting can be some
+# minutes old when LinkedIn first shows it, and a scan that is refused may come round to a search
+# only minutes later, so the minutes asked for must be well above both. Measured on a runner, the
+# list of the last 30 minutes was current (cards one minute old) and exact at its edge.
+FAST_WINDOW_MINUTES = 30.0
 # The shortest time from the start of one pass to the start of the next, however the pass ended.
 FAST_HURRY_GAP_SECONDS = 30.0
 # An address that LinkedIn refuses is asked more and more slowly, but never so slowly that one
-# round of newest pages, one per search, would take longer than this.
+# round of requests, one per search, would take longer than this.
 FAST_ROUND_SECONDS = 80.0
 WORK_MODE_UNKNOWN = "work mode not stated"
 
@@ -4424,22 +4398,20 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
     """One scan of Hyderabad: judge the postings not judged before and send an alert if one qualifies.
 
     watch: what the watcher remembers from one pass to the next of the same run - the number of
-    passes, the cards already dealt with ("seen"), the searches that have been read to their end
-    and what each has shown ("caught_up"), the searches waiting to be read in full ("full_due"),
-    the postings still waiting for their description ("carried"), and the keyword the next search
-    begins with.
+    passes, the cards already dealt with ("seen"), the list a pass could not finish and where it
+    stopped ("in_progress"), the postings still waiting for their description ("carried"), and
+    the keyword the next search begins with.
     """
     RUN_NOTES.clear()
     SEARCH_STATS.update(pages=0, failed=0, cut=0)
     SEARCH_SEEN.clear()
     watch = {} if watch is None else watch
-    number = watch["passes"] = int(watch.get("passes", 0)) + 1
+    watch["passes"] = int(watch.get("passes", 0)) + 1
     seen: Set[str] = watch.setdefault("seen", set())
     now_iso = datetime.now(timezone.utc).isoformat()
     # Postings an earlier pass found but could not get the description of: asked for again, directly.
     carried = [job for job in watch.get("carried", []) if str(job["job_id"]) not in state["decided"]]
     carried_ids = {str(job["job_id"]) for job in carried}
-    keywords = [k.strip() for k in args.keywords.split(",") if k.strip()] if args.keywords else list(SEARCH_TERMS)
     jobs = collect_jobs(
         hours=args.hours, target_count=0, delay=args.delay, source=args.source, proxy=args.proxy,
         keywords=args.keywords, location=FAST_ALERT_LOCATION,
@@ -4447,15 +4419,14 @@ def fast_alert_pass(state: Dict[str, Any], args: argparse.Namespace, watch: Dict
         search_options={
             # One empty page ends a search: this scan repeats every two minutes, so it keeps its request count low.
             "empty_pages_to_stop": 1, "budget_seconds": FAST_SEARCH_BUDGET_SECONDS,
-            # Newest first, and no further than the postings are new (see scrape_linkedin_guest_jobs).
+            # The postings of the last half hour, each search's list to its end (see scrape_linkedin_guest_jobs).
             "known_ids": set(state["decided"]) | seen | carried_ids,
-            "caught_up": watch.setdefault("caught_up", {}),
-            # Each keyword's turn to be read in full comes round every FAST_FULL_SEARCH_EVERY passes.
-            "read_in_full": {term for place, term in enumerate(keywords) if (number + place) % FAST_FULL_SEARCH_EVERY == 0},
             "first_term": int(watch.get("first_term", 0)),
-            "look_back_hours": FAST_LOOK_BACK_MINUTES / 60.0,
-            # ... one full reading per pass: the turns wait here, and one not completed keeps its place.
-            "full_due": watch.setdefault("full_due", []),
+            "recent_minutes": FAST_WINDOW_MINUTES,
+            # ... a list the time ran out on is carried on by the next pass where it stopped.
+            "in_progress": watch.setdefault("in_progress", {}),
+            # ... and the Easy Apply query is spent only on a posting that could still become an alert.
+            "worth_marking": lambda record: title_is_eligible(record) and location_is_eligible(record),
         },
         jd_budget_seconds=FAST_JD_BUDGET_SECONDS,
         carried=carried,

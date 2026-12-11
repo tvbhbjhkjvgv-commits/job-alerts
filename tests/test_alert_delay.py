@@ -5,6 +5,10 @@ The whole watcher runs - the real search, the real fetching of descriptions (the
 included), the real judging and mailing code - against a stand-in for LinkedIn and on a made-up
 clock, so 50 minutes of watching take a few seconds. Nothing is contacted.
 
+The stand-in behaves as LinkedIn's search was measured to (tools/linkedin_pages.py, on a GitHub
+runner): a list holds the postings inside the time asked for and no others, ten to a page, in an
+order that has nothing to do with their age and stays the same from one request to the next.
+
 Without --all the cases the 5-minute promise rests on are played and checked. With --all the same
 table is printed for harder weather as well (30, 50 and 70 % of requests refused, an address shut
 out for minutes); those figures are what the README quotes, and they are not checked.
@@ -60,6 +64,7 @@ class World:
     dead_proxy = False    # the first proxy of the list cannot be reached
     allowance = None      # (requests at a stretch, requests a minute) LinkedIn allows one address, or None: no such limit
     left = {}             # (address, kind of request) -> [requests it may still make, as of when]
+    behind = (0.0, 0.0)   # (share of search answers that are behind, by how many seconds): a server that has not caught up
     runner = 0            # every workflow run is a new runner, with an address of its own
     searches = 0          # result pages asked for (the other requests are for descriptions)
 
@@ -103,8 +108,11 @@ def answer(url, proxy):
         return 200, f'<div class="show-more-less-html__markup"><p>2-4 years of experience in {STACK} Work mode: Hybrid. Ref {job_id}</p></div>'
     q = parse_qs(urlsplit(url).query)
     keyword, start, easy = q["keywords"][0], int(q["start"][0]), q.get("f_AL") == ["true"]
-    live = [p for p in World.posts if p["shown"] <= World.now and World.now - p["at"] < 3600 and keyword in p["keywords"] and (p["easy"] or not easy)]
-    live.sort(key=lambda p: -p["at"])
+    within = float(q["f_TPR"][0][1:])   # "r1800": the postings of the last 1800 seconds
+    share, lag = World.behind
+    as_of = World.now - (lag if World.rng.random() < share else 0.0)   # a server that is behind answers with the list as it was
+    live = [p for p in World.posts if p["shown"] <= as_of and as_of - p["at"] < within and keyword in p["keywords"] and (p["easy"] or not easy)]
+    live.sort(key=lambda p: p["place"])  # LinkedIn's order: not by age, and the same from request to request
     return 200, "".join(card(p) for p in live[start:start + 10])
 
 
@@ -221,13 +229,13 @@ PROXY_ENV = ("LINKEDIN_PROXIES", "LINKEDIN_PROXY", "HTTPS_PROXY", "HTTP_PROXY", 
 
 
 def watch(label, refuse_direct=0.0, refuse_proxy=0.0, proxies=0, runs=2, per_hour=40, shut_out=0.0, dead_proxy=False, busy=False, late=(),
-          allowance=None):
+          allowance=None, behind=(0.0, 0.0)):
     """Play `runs` workflow runs of 25 minutes. Returns the waits (seconds) of the openings shown while watched.
 
     late: openings that LinkedIn shows late, as (shown at second, minutes old by then); their waits come back in a second list.
     """
     World.now, World.posts, World.alerted, World.requests, World.refused = 0.0, [], {}, 0, 0
-    World.allowance, World.left, World.runner, World.searches = allowance, {}, 0, 0
+    World.allowance, World.left, World.runner, World.searches, World.behind = allowance, {}, 0, 0, behind
     World.rng = random.Random(SEED)
     random.seed(SEED)  # the script's own jitter: a case gives the same figures whichever cases ran before it
     World.refuse_direct, World.refuse_proxy, World.shut_out_until, World.dead_proxy = refuse_direct, refuse_proxy, -1.0, dead_proxy
@@ -248,7 +256,7 @@ def watch(label, refuse_direct=0.0, refuse_proxy=0.0, proxies=0, runs=2, per_hou
     def post(at, keywords, shown=None):
         serial[0] += 1
         World.posts.append({"id": str(serial[0]), "at": at, "shown": at if shown is None else shown,
-                            "easy": World.rng.random() < 0.3, "keywords": keywords})
+                            "easy": World.rng.random() < 0.3, "keywords": keywords, "place": World.rng.random()})
         return World.posts[-1]["id"]
 
     at = -3600.0
@@ -306,13 +314,13 @@ half = watch("no proxies, half of all requests refused", refuse_direct=0.5)
 check("no proxies and half of all requests refused: no opening is lost, and at least four in five are still alerted within 5 minutes",
       half["never"] == 0 and half["in_time"] >= 0.8 * half["count"], f"{half['in_time']}/{half['count']}, never {half['never']}")
 
-# LinkedIn shows two openings late, far down a busy list: one 12 minutes old, one 40 minutes old.
+# LinkedIn shows two openings late, somewhere in a busy list: one 12 minutes old, one 40 minutes old.
 busy = watch("a keyword with a posting a minute; two openings shown late", busy=True, late=[(600, 12), (900, 40)])
 recent, old = busy["late"]
-check("an opening shown late, 12 minutes old and on the second page: found by the look-back, alerted within 5 minutes",
+check("an opening shown late, 12 minutes old and somewhere in a list of thirty: alerted within 5 minutes, because the list is read to its end",
       recent is not None and recent <= 300, str(recent))
-check("an opening shown late, 40 minutes old and on the fifth page: found by the keyword's full reading, within 12 minutes",
-      old is not None and old <= 720, str(old))
+check("an opening first shown when it is 40 minutes old is beyond the fast alert's half hour: it is left to the hourly report",
+      old is None, str(old))
 check("... and the busy keyword's other openings are alerted within 5 minutes all the same", busy["never"] == 0 and busy["waits"][-1] <= 300,
       f"slowest {busy['waits'][-1] / 60:.1f} min")
 
@@ -336,10 +344,14 @@ if EVERYTHING:
     watch("no proxies, shut out for the first 6 minutes of every run", refuse_direct=0.2, shut_out=360.0, runs=4)
     watch("3 proxies that are refused 60% of the time themselves", refuse_direct=0.7, refuse_proxy=0.6, proxies=3, runs=4)
     print("An address that is allowed only so many requests (15 at a stretch, then so many a minute):")
-    for a_minute in (6, 4, 3, 2):
+    for a_minute in (6, 4, 3, 2, 1.5, 1):
         watch(f"no proxies, {a_minute} requests a minute allowed", allowance=(15, a_minute), runs=4)
     watch("quiet city (15 openings an hour), 3 a minute allowed", allowance=(15, 3), per_hour=15, runs=4)
     watch("3 proxies, each allowed 3 a minute; own address 2", allowance=(15, 3), proxies=3, runs=4)
+    watch("busy keyword (a posting a minute), 3 a minute allowed", allowance=(15, 3), busy=True, runs=4)
+    print("Servers of LinkedIn's that are behind (their list is the one of some minutes ago):")
+    watch("one answer in three is 10 minutes behind", behind=(1 / 3, 600.0), runs=4)
+    watch("the same, and 3 requests a minute allowed", behind=(1 / 3, 600.0), allowance=(15, 3), runs=4)
 
 print()
 print("ALL PASS" if not failures else f"{len(failures)} FAILED: {failures}")

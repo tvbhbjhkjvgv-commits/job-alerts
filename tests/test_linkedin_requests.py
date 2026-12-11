@@ -1,4 +1,4 @@
-"""Offline checks of how LinkedIn is asked: the proxy chains, the time limits, and the fast alert's short searches.
+"""Offline checks of how LinkedIn is asked: the proxy chains, the time limits, and the fast alert's half-hour searches.
 
 Usage: python tests/test_linkedin_requests.py [<repo_dir>]   (default: the folder above tests/)
 LinkedIn is not contacted. Requests go to stand-in sessions, and in the last part to three small
@@ -65,9 +65,12 @@ POOL_TEXT = f"""
 class FakeTime:
     """A clock that only moves when the script sleeps, so that waits can be measured exactly."""
 
+    def __init__(self, start=5000.0):
+        self.start = start
+
     def __enter__(self):
         self.real = (m.time.monotonic, m.time.sleep, m.random.uniform)
-        self.now = self.began = 5000.0
+        self.now = self.began = self.start
         self.slept = []
         m.time.monotonic = lambda: self.now
         m.time.sleep = self.sleep
@@ -147,21 +150,27 @@ def asked(url):
     return q["keywords"][0], q.get("f_AL") == ["true"], int(q["start"][0]), q.get("sortBy") == ["DD"]
 
 
+def window(url):
+    """The time a search request asks for, as LinkedIn takes it: "r1800" is the last 1800 seconds."""
+    return parse_qs(urlsplit(url).query)["f_TPR"][0]
+
+
 class Board:
-    """A stand-in for LinkedIn's search: for each keyword its postings, newest first, ten to a page."""
+    """A stand-in for LinkedIn's search: for each keyword its postings in the order they are listed
+    (which, as on LinkedIn, need not be their order of age), ten to a page. A request is answered
+    with the postings that are inside the time it asks for.
+    """
 
     def __init__(self, posts):
         self.posts = posts            # keyword -> [(job id, minutes since posted, Easy Apply?)]
         self.refuse = lambda proxy, url: False
-        self.shuffled = False
 
     def answer(self, proxy, url):
         if self.refuse(proxy, url):
             return FakeResponse(429)
         keyword, easy, start, _ = asked(url)
-        rows = [row for row in self.posts.get(keyword, []) if row[2] or not easy][start:start + 10]
-        if self.shuffled:
-            rows = rows[1:] + rows[:1]
+        within = int(window(url)[1:]) / 60
+        rows = [row for row in self.posts.get(keyword, []) if (row[2] or not easy) and row[1] < within][start:start + 10]
         return FakeResponse(200, "".join(card(job_id, f"{minutes} minutes ago") for job_id, minutes, _ in rows))
 
 
@@ -459,96 +468,158 @@ check("... and the list it was given keeps its order", [j["job_id"][-3:] for j i
 order, _ = asked_for((0.5, 0.1, 0.3))
 check("descriptions, hourly: in the order the postings were found, as before", order == ["100", "101", "102"], str(order))
 
-# --- 7. the fast alert's searches: newest first, and no further than they are new --------------------
-POSTS = [(4470001000 + n, 2 * n + 2, n in (0, 5, 12)) for n in range(25)]  # 25 postings, 2 to 50 minutes old, three of them Easy Apply
+# --- 7. the fast alert's searches: the last half hour, each list read to its end --------------------
+# LinkedIn's lists are in no order of age, so the stand-in gives them in the order they are written here.
+POSTS = [(4470001000 + n, (7 * n) % 29 + 1, n in (0, 5, 12)) for n in range(25)]  # 25 postings, 1 to 29 minutes old, three of them Easy Apply
 EASY_IDS = {"4470001000", "4470001005", "4470001012"}
 SEARCH = "Python Developer|Hyderabad"
+WHOLE_LIST = [(False, 0), (False, 10), (False, 20)]
+
+
+def never(record):
+    return False
+
+
+def plan():
+    """The requests of the last search as (Easy Apply only?, first result)."""
+    return [asked(url)[1:3] for _, url in Net.calls]
+
+
+def fast(known, **more):
+    """One search as the fast alert makes it: the postings of the last half hour."""
+    return search(known_ids=known, recent_minutes=30, **more)
+
 
 board = Board({"Python Developer": list(POSTS)})
 setup(board.answer)
-caught_up = {}
+Recorder.lines.clear()
 with FakeTime():
-    found = search(known_ids=set(), caught_up=caught_up)
-plan = [asked(url) for _, url in Net.calls]
-check("first reading: every page, newest first", len(found) == 25 and all(newest for *_, newest in plan)
-      and [(easy, start) for _, easy, start, _ in plan] == [(False, 0), (False, 10), (False, 20), (False, 30), (True, 0), (True, 10)], str(plan))
-check("first reading: Easy Apply is told apart by the second query", {j["job_id"] for j in found if j["is_easy_apply"]} == EASY_IDS
-      and all(j["apply_type"] == ("⚡ Easy Apply" if j["is_easy_apply"] else "Normal Apply") for j in found))
-check("first reading: the search is now caught up, and every card it showed is remembered",
-      set(caught_up) == {SEARCH} and len(caught_up[SEARCH]) == 25 and len(m.SEARCH_SEEN) == 25)
+    found = fast(set())
+check("the list of the last half hour is read to its end: three requests for 25 postings, and none for a page after the one that was not full",
+      len(found) == 25 and plan()[:3] == WHOLE_LIST, str(plan()))
+check("... every request asks for the last 30 minutes, newest first", all(window(url) == "r1800" and asked(url)[3] for _, url in Net.calls),
+      str([window(url) for _, url in Net.calls]))
+check("... something was new, so the Easy Apply query follows and tells Easy Apply apart", plan()[3:] == [(True, 0)]
+      and {j["job_id"] for j in found if j["is_easy_apply"]} == EASY_IDS
+      and all(j["apply_type"] == ("⚡ Easy Apply" if j["is_easy_apply"] else "Normal Apply") for j in found), str(plan()))
+check("... every card it showed is remembered, and nothing is left for the next scan",
+      len(m.SEARCH_SEEN) == 25 and m.SEARCH_STATS["cut"] == 0 and m.SEARCH_STATS["next_term"] == 0, str(m.SEARCH_STATS))
+check("... and the log says how the search went: the cards of each page, their ages, and what was new",
+      any("How each search went (the last 30 minutes): Python Developer: 3 page(s) [10 10 5], 1-29 min old, 25 new (1 3 4 5 6 7 8 10 ... min old)"
+          " + 1 for Easy Apply [3]." in line for line in Recorder.lines), str([line for line in Recorder.lines if "How each" in line]))
 known = set(m.SEARCH_SEEN)
 
 setup(board.answer)
 with FakeTime():
-    search(known_ids=known, caught_up=caught_up)
-check("nothing new: one request, and the Easy Apply query is not made", [asked(url)[1:3] for _, url in Net.calls] == [(False, 0)], str(Net.calls))
-check("... and the search stays caught up", set(caught_up) == {SEARCH})
+    found = fast(known)
+check("nothing new: the whole list is read again, because a new posting can stand anywhere in it - and the Easy Apply query is not made",
+      plan() == WHOLE_LIST and len(found) == 25, str(plan()))
 
-board.posts["Python Developer"].insert(0, (4470002000, 1, False))
+board.posts["Python Developer"].insert(14, (4470002000, 3, False))   # a new posting in the middle of the second page
 setup(board.answer)
 with FakeTime():
-    found = search(known_ids=known, caught_up=caught_up)
+    found = fast(known)
 new = [j for j in found if j["job_id"] not in known]
-check("one new posting: it is found, in three requests", [j["job_id"] for j in new] == ["4470002000"]
-      and [asked(url)[1:3] for _, url in Net.calls] == [(False, 0), (False, 10), (True, 0)], str([asked(u)[1:3] for _, u in Net.calls]))
+check("one new posting, on the second page beneath known ones: it is found", [j["job_id"] for j in new] == ["4470002000"]
+      and plan() == WHOLE_LIST + [(True, 0)], str(plan()))
 check("... and labelled Normal Apply, because the Easy Apply list does not hold it", new and new[0]["apply_type"] == "Normal Apply")
 known.add("4470002000")
 
-board.posts["Python Developer"].insert(0, (4470002001, 1, True))
+board.posts["Python Developer"].insert(22, (4470002001, 2, True))    # and an Easy Apply one on the third
 setup(board.answer)
 with FakeTime():
-    found = search(known_ids=known, caught_up=caught_up)
+    found = fast(known)
 new = [j for j in found if j["job_id"] not in known]
 check("a new Easy Apply posting is labelled so", [(j["job_id"], j["apply_type"]) for j in new] == [("4470002001", "⚡ Easy Apply")], str(new)[:200])
 known.add("4470002001")
 
-board.shuffled = True
+# The second query costs a request, so it is kept for a posting that could still become an alert.
+board.posts["Python Developer"].insert(3, (4470002002, 1, True))
 setup(board.answer)
 with FakeTime():
-    search(known_ids=known, caught_up=caught_up)
-check("a page LinkedIn did not sort by date is not trusted: every page is read", len(Net.calls) == 4 and set(caught_up) == {SEARCH}, str(len(Net.calls)))
-board.shuffled = False
+    found = fast(known, worth_marking=never)
+check("a new posting that cannot become an alert (its title or its place does not fit): it is handed on, and no Easy Apply query is made for it",
+      "4470002002" in {j["job_id"] for j in found} and plan() == WHOLE_LIST, str(plan()))
+setup(board.answer)
+with FakeTime():
+    found = fast(known, worth_marking=lambda record: record["job_id"] == "4470002002")
+check("... one that can: the query is made", plan() == WHOLE_LIST + [(True, 0)]
+      and [j["apply_type"] for j in found if j["job_id"] == "4470002002"] == ["⚡ Easy Apply"], str(plan()))
+
+
+def faulty(record):
+    raise ValueError("no such field")
+
 
 setup(board.answer)
 with FakeTime():
-    search(known_ids=known, caught_up=caught_up, read_in_full={"Python Developer"})
-check("a keyword whose turn it is to be read in full: every page, but still no Easy Apply query when nothing is new",
-      [asked(url)[1:3] for _, url in Net.calls] == [(False, 0), (False, 10), (False, 20), (False, 30)], str([asked(u)[1:3] for _, u in Net.calls]))
-setup(board.answer)
-with FakeTime():
-    search(known_ids=known, caught_up=caught_up, read_in_full={"Django"})
-check("... when it is another keyword's turn, this one still ends at its first page", len(Net.calls) == 1 and set(caught_up) == {SEARCH}, str(len(Net.calls)))
+    found = fast(known, worth_marking=faulty)
+check("... and when that cannot be told, the query is made rather than left out", plan() == WHOLE_LIST + [(True, 0)] and len(found) == 28, str(plan()))
 
-# A reading that LinkedIn refused in the middle adds nothing to the search's record: the next one
-# starts at the top again and reads down to the part shown before. No further: a refused scan must
-# not make the next one ask for more.
-board.posts["Python Developer"][0:0] = [(4470003000 + n, 1, False) for n in range(12)]  # twelve new postings: more than one page
-board.refuse = lambda proxy, url: asked(url)[2] >= 10                                    # page 1 is refused
-before = {name: set(cards) for name, cards in caught_up.items()}
-setup(board.answer)
-with FakeTime():
-    found = search(known_ids=known, caught_up=caught_up, budget_seconds=60)
-known |= {j["job_id"] for j in found}
-check("a reading cut off by a refusal: what it found is handed on, and the search's record stays as the last complete reading left it",
-      caught_up == before and len([j for j in found if j["job_id"].startswith("44700030")]) == 10, f"{len(caught_up.get(SEARCH, ()))} {len(found)}")
-board.refuse = lambda proxy, url: False
-setup(board.answer)
-with FakeTime():
-    found = search(known_ids=known, caught_up=caught_up)
-new = sorted(j["job_id"] for j in found if j["job_id"] not in known)
-plan = [asked(url)[1:3] for _, url in Net.calls]
-check("... so the next reading finds the two postings behind the first page: from the top down to the part shown before, and no further",
-      new == ["4470003010", "4470003011"] and plan == [(False, 0), (False, 10), (False, 20), (True, 0)]
-      and len(caught_up[SEARCH]) == len(before[SEARCH]) + 12, f"{new} {plan}")
+# A posting can appear between the two queries: the Easy Apply list then holds a card the first list did not.
+between = Board({"Python Developer": [(4470002300, 4, False), (4470002301, 9, True)]})
 
-# Several keywords: first the newest page of every search, then the deeper pages.
+
+def and_one_more(proxy, url):
+    if asked(url)[1] and len(between.posts["Python Developer"]) == 2:
+        between.posts["Python Developer"].append((4470002302, 1, True))
+    return between.answer(proxy, url)
+
+
+setup(and_one_more)
+with FakeTime():
+    found = fast(set())
+check("a posting that appears between the two queries is handed on as well, with its Easy Apply mark",
+      sorted((j["job_id"], j["apply_type"]) for j in found)
+      == [("4470002300", "Normal Apply"), ("4470002301", "⚡ Easy Apply"), ("4470002302", "⚡ Easy Apply")] and "4470002302" in m.SEARCH_SEEN,
+      str([(j["job_id"], j["apply_type"]) for j in found]))
+
+# While LinkedIn is limiting the address, the second query would have to wait its turn. It is left out.
+limited = Board({"Python Developer": [(4470002400, 4, True), (4470002401, 9, False)]})
+limited.refuse = lambda proxy, url: len(Net.calls) == 1   # the first request is refused, the others are answered
+setup(limited.answer)
+Recorder.lines.clear()
+with FakeTime() as clock:
+    found = fast(set())
+check("the address was refused a moment ago and is resting: the posting is handed on at once, without the Easy Apply query",
+      plan() == [(False, 0), (False, 0)] and sorted(j["job_id"] for j in found) == ["4470002400", "4470002401"]
+      and not any(j["is_easy_apply"] for j in found) and clock.passed < 5, f"{plan()} {clock.passed:.1f}s")
+check("... and the log says that it was left out", any("no Easy Apply query (the address is resting)" in line for line in Recorder.lines),
+      str([line for line in Recorder.lines if "How each" in line]))
+
+# What is asked for: the last half hour, and never more than the alert's own window.
+aged = Board({"Python Developer": [(4470002100, 12, False), (4470002101, 31, False), (4470002102, 45, False)]})
+setup(aged.answer)
+with FakeTime():
+    found = fast(set(), worth_marking=never)
+check("a posting older than the half hour is not in the list asked for", [j["job_id"] for j in found] == ["4470002100"] and len(Net.calls) == 1, str(found)[:200])
+setup(aged.answer)
+with FakeTime():
+    found = search(known_ids=set(), worth_marking=never)
+check("without a number of minutes the fast alert's search asks for the whole window", len(found) == 3 and [window(u) for _, u in Net.calls] == ["r3600"])
+setup(aged.answer)
+with FakeTime():
+    found = search(known_ids=set(), worth_marking=never, recent_minutes=90)
+check("... and it never asks for more than the window", len(found) == 3 and [window(u) for _, u in Net.calls] == ["r3600"])
+
+# A list without end is not what a half hour can hold: the reading stops at its page limit, and says so.
+endless = Board({"Python Developer": [(4470002200 + n, 5, False) for n in range(130)]})
+setup(endless.answer)
+Recorder.lines.clear()
+with FakeTime():
+    found = fast(set(), worth_marking=never)
+check("a list that does not end is read no further than its page limit (ten pages), and the log says so",
+      len(found) == 100 == m.FAST_LIST_MAX_PAGES * m.LINKEDIN_PAGE_CARDS and len(Net.calls) == 10
+      and any("STOPPED AT ITS PAGE LIMIT" in line for line in Recorder.lines), f"{len(found)} {len(Net.calls)}")
+
+# Several keywords: one search after the other, each list to its end.
 KEYWORDS = ["A", "B", "C"]
-FIRST_PAGES = [("A", 0), ("B", 0), ("C", 0)]
+ALL_PAGES = [("A", 0), ("A", 10), ("B", 0), ("B", 10), ("C", 0), ("C", 10)]
 
 
 def three_keywords():
-    """Fifteen postings under each of three keywords: two result pages, and an empty third."""
-    return Board({name: [(4470004000 + 100 * k + n, 2 * n + 2, False) for n in range(15)] for k, name in enumerate(KEYWORDS)})
+    """Fifteen postings under each of three keywords, in no order of age: a full page, and a page of five."""
+    return Board({name: [(4470004000 + 100 * k + n, (11 * n) % 28 + 1, False) for n in range(15)] for k, name in enumerate(KEYWORDS)})
 
 
 def route():
@@ -556,58 +627,64 @@ def route():
     return [(keyword, start) for keyword, easy, start, _ in (asked(url) for _, url in Net.calls) if not easy]
 
 
-def watch(known, caught_up, **more):
-    return search(known_ids=known, caught_up=caught_up, keywords_list=KEYWORDS, **more)
+def watch(known, **more):
+    return fast(known, keywords_list=KEYWORDS, **more)
 
 
 many = three_keywords()
 setup(many.answer)
-caught_up = {}
 with FakeTime():
-    found = watch(set(), caught_up)
-check("three keywords: the newest page of each is read before the second page of any",
-      route() == FIRST_PAGES + [("A", 10), ("A", 20), ("B", 10), ("B", 20), ("C", 10), ("C", 20)] and len(found) == 45, str(route()))
-check("... all three are caught up, and the search did not run out of time",
-      len(caught_up) == 3 and m.SEARCH_STATS["cut"] == 0 and m.SEARCH_STATS["next_term"] == 0, f"{caught_up} {m.SEARCH_STATS}")
+    found = watch(set(), worth_marking=never)
+check("three keywords: one list after the other, each read to its end, six requests in all", route() == ALL_PAGES and len(Net.calls) == 6 and len(found) == 45, str(route()))
+check("... the search did not run out of time, and the next one begins where this one began",
+      m.SEARCH_STATS["cut"] == 0 and m.SEARCH_STATS["next_term"] == 0, str(m.SEARCH_STATS))
 known = set(m.SEARCH_SEEN)
 
 setup(many.answer)
 with FakeTime():
-    watch(known, caught_up)
-check("nothing new under three keywords: three requests in all", route() == FIRST_PAGES and len(Net.calls) == 3, str(len(Net.calls)))
+    watch(known)
+check("nothing new under three keywords: the same six requests, and no Easy Apply query", route() == ALL_PAGES and len(Net.calls) == 6, str(len(Net.calls)))
 
-caught_up.pop("B|Hyderabad")                       # B was not read to its end the time before
-many.posts["C"].insert(0, (4470004900, 1, False))      # and C has a new posting
+# A posting that may be sent is not kept waiting for the other searches.
+many.posts["B"].insert(12, (4470004900, 2, True))
+setup(many.answer)
+Recorder.lines.clear()
+with FakeTime():
+    found = watch(known)
+steps = [(keyword, easy, start) for keyword, easy, start, _ in (asked(url) for _, url in Net.calls)]
+check("a search shows a posting that may be sent: its Easy Apply query is made, and the scan ends its search there",
+      steps == [("A", False, 0), ("A", False, 10), ("B", False, 0), ("B", False, 10), ("B", True, 0)]
+      and [j["apply_type"] for j in found if j["job_id"] == "4470004900"] == ["⚡ Easy Apply"], str(steps))
+check("... the next scan follows at once and begins with the keyword that was not read",
+      m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["next_term"] == 2
+      and any("stopped after 2 of 3 keyword(s) to send what it found" in line for line in Recorder.lines), str(m.SEARCH_STATS))
+known.add("4470004900")
 setup(many.answer)
 with FakeTime():
-    found = watch(known, caught_up)
-check("the deeper pages: a search that can end early (C, which has news) comes before a full reading (B)",
-      route() == FIRST_PAGES + [("C", 10), ("B", 10), ("B", 20)], str(route()))
-check("... the new posting is found, and every search is caught up again", "4470004900" in {j["job_id"] for j in found} and len(caught_up) == 3, str(caught_up))
+    watch(known, first_term=2)
+check("a search begins with the keyword it is told to, and still reads all of them",
+      route() == [("C", 0), ("C", 10), ("A", 0), ("A", 10), ("B", 0), ("B", 10)], str(route()))
+check("... and when it finishes, the next one begins where this one began", m.SEARCH_STATS["next_term"] == 2 and m.SEARCH_STATS["cut"] == 0, str(m.SEARCH_STATS))
+many.posts["C"].insert(4, (4470004901, 2, False))
+setup(many.answer)
+with FakeTime():
+    found = watch(known)
+check("a posting that may be sent under the last keyword: nothing is left to read, so the next scan keeps its usual time",
+      route() == ALL_PAGES and "4470004901" in {j["job_id"] for j in found} and m.SEARCH_STATS["cut"] == 0, f"{route()} {m.SEARCH_STATS}")
 
-# Out of time among the first pages: the next search begins with the keyword that was not read.
+# Out of time: the next scan begins with the keyword this one stopped at.
 many = three_keywords()
 many.refuse = lambda proxy, url: asked(url)[0] != "A"
 setup(many.answer)
-caught_up = {}
 with FakeTime() as clock:
-    found = watch(set(), caught_up, budget_seconds=20)
-check("out of time at the second keyword: what the first one's newest page showed is kept, the limit is not passed",
-      len(found) == 10 and clock.passed <= 20 + TINY and m.SEARCH_STATS["cut"] == 1, f"{len(found)} {clock.passed:.1f}s {m.SEARCH_STATS}")
-check("... no search was read to its end, so none counts as caught up", caught_up == {}, str(caught_up))
+    found = watch(set(), worth_marking=never, budget_seconds=20)
+check("out of time at the second keyword: what the first one's list showed is kept, and the limit is not passed",
+      len(found) == 15 and clock.passed <= 20 + TINY and m.SEARCH_STATS["cut"] == 1, f"{len(found)} {clock.passed:.1f}s {m.SEARCH_STATS}")
 check("... the next search begins with the second keyword", m.SEARCH_STATS["next_term"] == 1, str(m.SEARCH_STATS))
-many.refuse = lambda proxy, url: False
-setup(many.answer)
-with FakeTime():
-    watch(set(), caught_up, first_term=1)
-check("a search begins with the keyword it is told to, and still asks for all of them",
-      route()[:3] == [("B", 0), ("C", 0), ("A", 0)] and len(route()) == 9 and len(caught_up) == 3, str(route()))
-check("... and when it finishes, the next one begins where this one began", m.SEARCH_STATS["next_term"] == 1 and m.SEARCH_STATS["cut"] == 0, str(m.SEARCH_STATS))
 many.refuse = lambda proxy, url: True
-before = {name: set(cards) for name, cards in caught_up.items()}
 setup(many.answer)
 with FakeTime() as clock:
-    watch(set(), caught_up, first_term=2, budget_seconds=60)
+    watch(set(), first_term=2, budget_seconds=60)
     still_resting = m.linkedin_chain().next_link()
 check("refused from the first request: it moves on by one keyword, so no keyword is stuck behind another",
       m.SEARCH_STATS["next_term"] == 0 and clock.passed <= 60 + TINY and m.SEARCH_STATS["failed"] == m.SEARCH_STATS["pages"] == 1, f"{m.SEARCH_STATS} {clock.passed:.1f}s")
@@ -615,91 +692,93 @@ check("... the waits grow while the address goes on being refused: 4, 7, 13, 25 
       clock.slept == [4.0, 7.0, 13.0, 25.0] and [keyword for keyword, _ in route()] == ["C"] * 5, f"{clock.slept} {route()}")
 check("... and that wait is kept by the next scan: the address is not asked again before it is over",
       still_resting == (0, 25.0), str(still_resting))
-check("... and the refused scan leaves every search's record as it was", caught_up == before and len(before) == 3, str(sorted(caught_up)))
-many.refuse = lambda proxy, url: False
-setup(many.answer)
-with FakeTime():
-    watch({str(job_id) for rows in many.posts.values() for job_id, _, _ in rows}, caught_up)
-check("... so the scan after it has nothing more to read because of the refusal: the three newest pages, three requests",
-      route() == FIRST_PAGES and len(Net.calls) == 3, str(route()))
 
-# Out of time among the deeper pages: the first full reading of the next search goes to another keyword.
-many = three_keywords()
-many.refuse = lambda proxy, url: asked(url)[2] >= 10
-setup(many.answer)
-caught_up = {}
+# A list the time ran out on is carried on by the next scan where it stopped.
+board = Board({"Python Developer": list(POSTS)})
+board.refuse = lambda proxy, url: asked(url)[2] >= 10
+note = {}
+setup(board.answer)
 with FakeTime() as clock:
-    found = watch(set(), caught_up, budget_seconds=20)
-check("out of time among the deeper pages: the newest page of every keyword had been read first",
-      route()[:3] == FIRST_PAGES and len(found) == 30 and clock.passed <= 20 + TINY, f"{route()} {len(found)} {clock.passed:.1f}s")
-check("... and the next search gives its first full reading to the next keyword, not to the same one again",
-      m.SEARCH_STATS["next_term"] == 1 and m.SEARCH_STATS["cut"] == 1 and caught_up == {}, f"{m.SEARCH_STATS} {caught_up}")
-many.refuse = lambda proxy, url: False
+    found = fast(set(), worth_marking=never, in_progress=note, budget_seconds=20)
+    stopped_at = clock.now
+    check("out of time in the middle of a list: what its first page showed is handed on, and the note says where the list stands",
+          len(found) == 10 and {key: note.get(key) for key in ("search", "window", "start")} == {"search": SEARCH, "window": "r1800", "start": 10}
+          and 0 <= stopped_at - note["at"] <= 20, f"{len(found)} {note}")
+    check("... the next scan follows at once and begins with the same keyword", m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["next_term"] == 0, str(m.SEARCH_STATS))
+    known = set(m.SEARCH_SEEN)
+    board.refuse = lambda proxy, url: False
+    Net.calls = []
+    Recorder.lines.clear()
+    found = fast(known, worth_marking=never, in_progress=note)
+    check("... and carries the list on from there: two requests, not three, and the note is done with",
+          plan() == [(False, 10), (False, 20)] and len([j for j in found if j["job_id"] not in known]) == 15 and note == {}, f"{plan()} {note}")
+    check("... which the log shows", any("Python Developer: 2 page(s) [10 5] from result 11 on" in line for line in Recorder.lines),
+          str([line for line in Recorder.lines if "How each" in line]))
+
+for name, spoil in (("a note older than two minutes", lambda note, clock: setattr(clock, "now", clock.now + m.FAST_RESUME_SECONDS + 1)),
+                    ("a note about another search", lambda note, clock: note.update(search="Django|Hyderabad")),
+                    ("a note about another number of minutes", lambda note, clock: note.update(window="r3600"))):
+    board.refuse = lambda proxy, url: asked(url)[2] >= 10
+    note = {}
+    setup(board.answer)
+    with FakeTime() as clock:
+        fast(set(), worth_marking=never, in_progress=note, budget_seconds=20)
+        spoil(note, clock)
+        board.refuse = lambda proxy, url: False
+        Net.calls = []
+        fast(set(), worth_marking=never, in_progress=note)
+    check(f"{name} is not gone by: the list is read from the top", plan() == WHOLE_LIST and note == {}, f"{plan()} {note}")
+
+board.refuse = lambda proxy, url: asked(url)[2] >= 10
+note = {}
+setup(board.answer)
+with FakeTime() as clock:
+    fast(set(), worth_marking=never, in_progress=note, budget_seconds=20)
+    before = dict(note)
+    board.refuse = lambda proxy, url: True
+    fast(set(), worth_marking=never, in_progress=note, budget_seconds=5)
+    check("a scan that is refused before it gets anywhere leaves the note as it was", note == before and note["start"] == 10, str(note))
+    board.refuse = lambda proxy, url: False
+    Net.calls = []
+    fast(set(), worth_marking=never, in_progress=note)
+    check("... so the scan after it still carries the list on", plan() == [(False, 10), (False, 20)] and note == {}, str(plan()))
+
+# A page that is not answered after all its tries ends that list, not the scan.
+many = three_keywords()
+many.refuse = lambda proxy, url: asked(url)[0] == "A" and asked(url)[2] >= 10
+note = {}
 setup(many.answer)
 with FakeTime():
-    watch(set(), caught_up, first_term=1)
-check("... which it does: first pages B, C, A, then the full readings in the same order",
-      route() == [("B", 0), ("C", 0), ("A", 0), ("B", 10), ("B", 20), ("C", 10), ("C", 20), ("A", 10), ("A", 20)], str(route()))
-
-# News under every keyword while LinkedIn refuses every second page.
-known = set(m.SEARCH_SEEN)
-for k, name in enumerate(KEYWORDS):
-    many.posts[name].insert(0, (4470004950 + k, 1, False))
-many.refuse = lambda proxy, url: asked(url)[2] >= 10
-before = {name: set(cards) for name, cards in caught_up.items()}
-setup(many.answer)
-with FakeTime():
-    found = watch(known, caught_up, budget_seconds=20)
-new = sorted(j["job_id"] for j in found if j["job_id"] not in known)
-check("news under every keyword and no search can be finished: all three new postings are found all the same",
-      new == ["4470004950", "4470004951", "4470004952"], str(new))
-check("... the searches' records are left as they were", caught_up == before and len(before) == 3 and m.SEARCH_STATS["cut"] == 1, str(sorted(caught_up)))
-many.refuse = lambda proxy, url: False
-setup(many.answer)
-with FakeTime():
-    watch(known | set(new), caught_up)
-check("... so the next scan reads each search from the top down to the part shown before: two pages each, and no full reading",
-      route() == FIRST_PAGES + [("A", 10), ("B", 10), ("C", 10)] and len(Net.calls) == 6, str(route()))
-
-# A posting the watcher knows from another keyword's search must not end this search early.
-other = Board({"B": [(4470006100 + n, 2 * n + 30, False) for n in range(15)]})
-setup(other.answer)
-caught_up = {}
-with FakeTime():
-    search(known_ids=set(), caught_up=caught_up, keywords_list=["B"])
-known = set(m.SEARCH_SEEN)
-shared = [(4470006000 + n, n + 1, False) for n in range(10)]   # ten new postings that keyword A's search has shown already
-other.posts["B"][0:0] = shared + [(4470006050, 12, False)]     # and beneath them one that only this keyword lists
-known |= {str(job_id) for job_id, _, _ in shared}
-setup(other.answer)
-with FakeTime():
-    found = search(known_ids=known, caught_up=caught_up, keywords_list=["B"])
-check("a first page full of postings known from another keyword: the search reads on and finds the new one beneath them",
-      "4470006050" in {j["job_id"] for j in found} and route() == [("B", 0), ("B", 10), ("B", 20)], str(route()))
-setup(other.answer)
-with FakeTime():
-    search(known_ids=known, caught_up=caught_up, keywords_list=["B"])
-check("... after which the search has shown them itself, and ends at its first page again", route() == [("B", 0)], str(route()))
+    found = watch(set(), worth_marking=never, in_progress=note, budget_seconds=600)
+check("a page LinkedIn does not answer after all its tries ends that list only: the other searches are read",
+      route() == [("A", 0)] + [("A", 10)] * 5 + ALL_PAGES[2:] and len(found) == 40, str(route()))
+check("... the search waits for its next turn: nothing is noted to be carried on, and nothing is left for a scan to follow at once",
+      note == {} and m.SEARCH_STATS["cut"] == 0 and m.SEARCH_STATS["failed"] == 1, f"{note} {m.SEARCH_STATS}")
 
 
-# Made-up histories of a watcher: postings arrive, LinkedIn refuses now and then, the time is short.
-# Whatever happens, a search that counts as caught up must have nothing it has not shown beneath
-# something it has, because that is where the next scan stops reading.
+# Made-up histories of a watcher: postings arrive anywhere in the lists, LinkedIn refuses now and
+# then, the time is short, scans follow each other closely or not. Whatever happens: a scan keeps
+# its limit, hands on every card it saw, a list that counts as read to its end has shown all of
+# its cards, the note of an unfinished list belongs to the keyword the next scan begins with -
+# and once LinkedIn answers again, every posting of the last half hour is handed on.
 def history(seed):
     """One history. Returns what went wrong in it, or an empty text."""
     rng = random.Random(seed)
     names = ["A", "B", "C"]
-    listed = {name: [] for name in names}   # newest first: (job id, the minute it was posted, Easy Apply?)
+    listed = {name: [] for name in names}   # in LinkedIn's order, which is none: (job id, the minute it was posted, Easy Apply?)
     serial = [4480000000 + seed * 1000]
+    may_be_sent = set()
     minute = 0
 
     def post(count):
         for _ in range(count):
             serial[0] += 1
+            if rng.random() < 0.4:
+                may_be_sent.add(str(serial[0]))
             for name in rng.sample(names, rng.choice([1, 1, 2, 3])):
-                listed[name].insert(0, (serial[0], minute, rng.random() < 0.3))
+                listed[name].insert(rng.randint(0, len(listed[name])), (serial[0], minute, rng.random() < 0.3))
 
-    def scan(refusing, budget, in_full, look_back=0.0):
+    def scan(refusing, budget, gap):
         board = Board({name: [(job_id, minute - at + 1, easy) for job_id, at, easy in rows] for name, rows in listed.items()})
         answered = [0]
 
@@ -712,9 +791,10 @@ def history(seed):
         board.refuse = refuse
         setup(board.answer)
         m.SEARCH_STATS["next_term"] = 0
-        with FakeTime() as clock:
-            found = search(known_ids=set(state["known"]), caught_up=state["caught_up"], keywords_list=names, full_due=state["due"],
-                           read_in_full=in_full, first_term=state["first_term"], budget_seconds=budget, look_back_hours=look_back)
+        with FakeTime(state["clock"] + gap) as clock:
+            found = fast(set(state["known"]), keywords_list=names, first_term=state["first_term"], budget_seconds=budget,
+                         in_progress=state["note"], worth_marking=lambda record: record["job_id"] in may_be_sent)
+        state["clock"] = clock.now
         returned = {j["job_id"] for j in found}
         state["known"] |= m.SEARCH_SEEN
         state["returned"] |= returned
@@ -723,42 +803,48 @@ def history(seed):
             return f"took {clock.passed:.1f}s of {budget}s"
         if not m.SEARCH_SEEN <= returned:
             return "a card was seen but not handed on"
-        for name in names:
-            shown = state["caught_up"].get(f"{name}|Hyderabad")
-            if shown is None:
-                continue
-            marks = [str(job_id) in shown for job_id, _, _ in listed[name]]
-            if marks != sorted(marks):
-                return f"{name} counts as caught up with a posting it never showed beneath one it did"
+        for entry in m.SEARCH_TRACE:
+            if entry["how"] == "complete":
+                shown = {str(job_id) for job_id, age, _ in board.posts[entry["term"]] if age < 30}
+                rest = [str(job_id) for job_id, age, _ in board.posts[entry["term"]] if age < 30][entry["from"]:]
+                if not set(rest) <= m.SEARCH_SEEN:
+                    return f"{entry['term']} counts as read to its end, but {len(set(rest) - m.SEARCH_SEEN)} of its {len(shown)} cards were not shown"
+        if state["note"]:
+            if not m.SEARCH_STATS["cut"]:
+                return "a list is noted as unfinished although nothing is left for the next scan"
+            if state["note"]["search"] != f"{names[state['first_term']]}|Hyderabad":
+                return f"the unfinished list is {state['note']['search']}, but the next scan begins with {names[state['first_term']]}"
         return ""
 
-    state = {"known": set(), "caught_up": {}, "first_term": 0, "returned": set(), "due": []}
-    look_back = rng.choice([0.0, 0.25])
-    minute = -30
+    state = {"known": set(), "first_term": 0, "returned": set(), "note": {}, "clock": 5000.0}
+    minute = -20
     while minute < 0:
         post(rng.choice([0, 1, 2]))
         minute += 1
     for _ in range(rng.randint(4, 9)):
         post(rng.choice([0, 0, 1, 2, 3, 12]))
-        wrong = scan(rng.choice(["none", "none", "some", "deep", "all", "late"]), rng.choice([8, 15, 30, 60]),
-                     {name for name in names if rng.random() < 0.2}, look_back)
+        wrong = scan(rng.choice(["none", "none", "some", "deep", "all", "late"]), rng.choice([8, 15, 30, 60]), rng.choice([0, 5, 30, 30, 200]))
         if wrong:
             return wrong
         minute += 2
-    for _ in range(4):   # LinkedIn answers again, and there is time: one full reading that is still due per scan
-        wrong = scan("none", 600, set())
+    # LinkedIn answers again and there is time. A scan still stops at a posting that may be sent,
+    # so it can take a few of them until every list has been read from its top.
+    for _ in range(6):
+        wrong = scan("none", 600, 30)
         if wrong:
             return wrong
-    everything = {str(job_id) for rows in listed.values() for job_id, _, _ in rows}
-    if not everything <= state["returned"]:
-        return f"{len(everything - state['returned'])} posting(s) were never handed on"
-    if len(state["caught_up"]) != 3:
-        return "not every search is caught up at the end"
-    if state["due"]:
-        return f"{len(state['due'])} full reading(s) are still due after four quiet scans"
-    scan("none", 600, set())
-    if len(Net.calls) != 3:
-        return f"a scan with nothing new took {len(Net.calls)} requests"
+    in_reach = {name: [str(job_id) for job_id, at, _ in rows if minute - at + 1 < 30] for name, rows in listed.items()}
+    missed = {job_id for rows in in_reach.values() for job_id in rows} - state["returned"]
+    if missed:
+        return f"{len(missed)} posting(s) of the last half hour were never handed on"
+    if state["note"]:
+        return "a list is still noted as unfinished after six quiet scans"
+    wrong = scan("none", 600, 30)
+    if wrong:
+        return wrong
+    needed = sum(len(rows) // 10 + 1 for rows in in_reach.values())   # a list that ends with a full page takes one request more
+    if len(Net.calls) != needed or m.SEARCH_STATS["cut"]:
+        return f"a scan with nothing new took {len(Net.calls)} requests where the lists take {needed}"
     return ""
 
 
@@ -766,7 +852,7 @@ level = m.LOG.level
 m.LOG.setLevel(logging.CRITICAL)   # thousands of refusals are played through; their warnings would fill the log
 wrong = [(seed, problem) for seed, problem in ((seed, history(seed)) for seed in range(HISTORIES)) if problem]
 m.LOG.setLevel(level)
-check(f"{HISTORIES} made-up histories with refusals and short time limits: no posting is ever passed over, and every scan keeps its limit",
+check(f"{HISTORIES} made-up histories with refusals and short time limits: no posting of the last half hour is passed over, and every scan keeps its limit",
       not wrong, str(wrong[:3]))
 
 # The waits follow the address, not the page: after an answer they start short again.
@@ -782,7 +868,7 @@ def every_other(proxy, url):
 many.refuse = every_other
 setup(many.answer)
 with FakeTime() as clock:
-    watch(set(), {}, budget_seconds=600)
+    watch(set(), worth_marking=never, budget_seconds=600)
 waits = [round(seconds, 2) for seconds in clock.slept if seconds >= 1]
 check("refused every other time: after each refusal the address is asked half as often, and an answer eases that only a little",
       waits[:8] == [4.0, 2.0, 5.8, 3.44, 8.68, 5.74, 13.29, 9.43] and max(waits) == 25.0, str(waits[:12]))
@@ -800,17 +886,17 @@ def only_the_first(proxy, url):
 many.refuse = only_the_first
 setup(many.answer)
 with FakeTime() as clock:
-    watch(set(), {}, budget_seconds=600)
+    watch(set(), worth_marking=never, budget_seconds=600)
 waits = [round(seconds, 2) for seconds in clock.slept if seconds >= 1]
 check("refused once: the next few requests keep a pause that shrinks, and then there is none",
-      waits == [4.0, 2.0, 1.52, 1.14] and len(Net.calls) > 8, f"{waits} {len(Net.calls)}")
+      waits == [4.0, 2.0, 1.52, 1.14] and len(Net.calls) == 7, f"{waits} {len(Net.calls)}")
 
-# Many searches: an address is never asked so slowly that their newest pages could not be read in a round.
+# Many searches: an address is never asked so slowly that one request for each could not be made in a round.
 wide = Board({name: [(4470008000 + 100 * k + n, 2 * n + 2, False) for n in range(3)] for k, name in enumerate("ABCDEFGH")})
 wide.refuse = lambda proxy, url: True
 setup(wide.answer)
 with FakeTime() as clock:
-    search(known_ids=set(), caught_up={}, keywords_list=list("ABCDEFGH"), budget_seconds=60)
+    fast(set(), keywords_list=list("ABCDEFGH"), budget_seconds=60)
 check("eight searches, all refused: the waits stop growing at ten seconds (80 seconds for a round of eight), and the limit is kept",
       clock.slept == [4.0, 7.0, 11.0, 11.0, 11.0, 11.0] and clock.passed <= 60 and m.FAST_ROUND_SECONDS == 80, f"{clock.slept} {clock.passed:.0f}s")
 
@@ -826,101 +912,45 @@ def refuse_all(proxy, url):
 
 setup(refuse_all, fast=True, LINKEDIN_PROXIES=POOL_TEXT, PROXY_SLOT=0, PROXY_RESERVED=1)
 with FakeTime() as clock:
-    watch(set(), {}, budget_seconds=60)
+    watch(set(), budget_seconds=60)
 check("three proxies and the runner's own address, all refused throughout: each address is asked again only after its rest, which grows (4, 7, 13, 25 seconds)",
       len(asked_at) == 4 and all(times == [0.0, 4.0, 11.0, 24.0, 49.0] for times in asked_at.values()), str(list(asked_at.values())))
 check("... every page has its own tries, so the scan is ended by its time limit and the next one follows at once",
       m.SEARCH_STATS["cut"] == 1 and m.SEARCH_STATS["pages"] == m.SEARCH_STATS["failed"] == 3 and clock.passed <= 60, f"{m.SEARCH_STATS} {clock.passed:.0f}s")
 
 # LinkedIn names the wait itself (Retry-After): it is obeyed, also when it reaches into the next scan.
-many = three_keywords()
-many.refuse = lambda proxy, url: True
-real_answer = many.answer
 setup(lambda proxy, url: FakeResponse(429, headers={"Retry-After": "40"}))
 with FakeTime() as clock:
-    watch(set(), {}, budget_seconds=30)
+    watch(set(), budget_seconds=30)
     first_asked = len(Net.calls)
     check("LinkedIn says 'retry after 40 seconds' and the scan has 30 left: it asks once and stops, it does not ask again after a few seconds",
           first_asked == 1 and clock.passed < 1 and m.SEARCH_STATS["cut"] == 1, f"{first_asked} {clock.passed:.1f}s")
-    watch(set(), {}, budget_seconds=60)
+    watch(set(), budget_seconds=60)
     check("... and the next scan waits out the rest of the 40 seconds before it asks", len(Net.calls) == 2 and 40 <= clock.passed <= 42, f"{len(Net.calls)} {clock.passed:.1f}s")
 
-# A posting that LinkedIn shows late stands among older ones. The look-back finds it at once.
-busy = Board({"Python Developer": [(4470007000 + n, n + 1, False) for n in range(30)]})   # one posting a minute
+# A posting that LinkedIn shows late stands among older and younger ones, on any page.
+busy = Board({"Python Developer": [(4470007000 + n, (9 * n) % 28 + 1, False) for n in range(28)]})
 setup(busy.answer)
-caught_up = {}
 with FakeTime():
-    search(known_ids=set(), caught_up=caught_up)
+    fast(set(), worth_marking=never)
 known = set(m.SEARCH_SEEN)
-busy.posts["Python Developer"].insert(12, (4470007900, 13, False))   # shown late: 13 minutes old, on the second page
+busy.posts["Python Developer"].insert(17, (4470007900, 13, False))   # shown late: 13 minutes old already, in the middle of the second page
 setup(busy.answer)
 with FakeTime():
-    found = search(known_ids=known, caught_up=dict(caught_up))
-check("without a look-back, a search with nothing new on its first page ends there, and a posting shown late on the second is not seen",
-      len(Net.calls) == 1 and "4470007900" not in {j["job_id"] for j in found}, str(len(Net.calls)))
+    found = fast(known)
+check("a posting LinkedIn shows late, 13 minutes old and far down the list: it is found all the same, because the list is read to its end",
+      "4470007900" in {j["job_id"] for j in found}, str(plan()))
+busy.posts["Python Developer"].insert(5, (4470007901, 40, False))    # first shown when it is 40 minutes old
 setup(busy.answer)
 with FakeTime():
-    found = search(known_ids=known, caught_up=caught_up, look_back_hours=0.25)
-check("with a look-back of 15 minutes the search reads on until it reaches postings that old, and finds it",
-      "4470007900" in {j["job_id"] for j in found} and [start for _, _, start, _ in (asked(u) for _, u in Net.calls) if start >= 0][:3] == [0, 10, 20],
-      str([asked(u)[1:3] for _, u in Net.calls]))
+    found = fast(known | {"4470007900"})
+check("a posting first shown when it is older than the half hour is not in the fast alert's list: that one it does not see",
+      "4470007901" not in {j["job_id"] for j in found} and "4470007901" not in m.SEARCH_SEEN)
 setup(busy.answer)
 with FakeTime():
-    search(known_ids=known | {"4470007900"}, caught_up=caught_up, look_back_hours=0.25)
-check("... a busy search then costs two requests when nothing is new: down to the page that reaches 15 minutes back",
-      [asked(u)[1:3] for _, u in Net.calls] == [(False, 0), (False, 10)], str([asked(u)[1:3] for _, u in Net.calls]))
-
-# One full reading per scan. The turns wait in a queue, and a reading that was not completed keeps its place.
-many = three_keywords()
-setup(many.answer)
-caught_up, due = {}, []
-with FakeTime():
-    watch(set(), caught_up, full_due=due)
-known = set(m.SEARCH_SEEN)
-check("the first reading of every search is a full one, and leaves nothing waiting", len(caught_up) == 3 and due == [], str(due))
-setup(many.answer)
-with FakeTime():
-    watch(known, caught_up, read_in_full={"B", "C"}, full_due=due)
-check("two keywords' turns in one scan: one is read in full by it, the other waits for the next scan",
-      route() == FIRST_PAGES + [("B", 10), ("B", 20)] and due == ["C|Hyderabad"], f"{route()} {due}")
-many.refuse = lambda proxy, url: True
-setup(many.answer)
-with FakeTime():
-    watch(known, caught_up, read_in_full={"A"}, full_due=due, budget_seconds=20)
-check("a scan that is refused: the reading that was due stays first in the queue, and the keyword whose turn came joins behind it",
-      due == ["C|Hyderabad", "A|Hyderabad"], str(due))
-many.refuse = lambda proxy, url: False
-setup(many.answer)
-with FakeTime():
-    watch(known, caught_up, full_due=due)
-check("... the next scan gives C its full reading, although it is nobody's turn, and A's waits one scan more",
-      route() == FIRST_PAGES + [("C", 10), ("C", 20)] and due == ["A|Hyderabad"], f"{route()} {due}")
-setup(many.answer)
-with FakeTime():
-    watch(known, caught_up, full_due=due)
-check("... then A's", route() == FIRST_PAGES + [("A", 10), ("A", 20)] and due == [], f"{route()} {due}")
-setup(many.answer)
-with FakeTime():
-    watch(known, caught_up, full_due=due)
-check("... and a scan with nothing due and nothing new asks for the three newest pages and no more", route() == FIRST_PAGES and len(Net.calls) == 3, str(route()))
-
-# Among the deeper pages, a search that holds something new goes first: its second query marks it Easy Apply.
-many = three_keywords()
-setup(many.answer)
-caught_up = {}
-with FakeTime():
-    watch(set(), caught_up)
-known = set(m.SEARCH_SEEN)
-caught_up.pop("A|Hyderabad")                             # A must be read in full
-many.posts["C"].insert(0, (4470004990, 1, True))         # C has a new Easy Apply posting
-setup(many.answer)
-with FakeTime():
-    found = watch(known, caught_up)
-steps = [(keyword, easy, start) for keyword, easy, start, _ in (asked(url) for _, url in Net.calls)]
-check("the search holding a new posting is finished first, Easy Apply query and all, before another search's full reading",
-      steps[:3] == [("A", False, 0), ("B", False, 0), ("C", False, 0)]
-      and steps[3:7] == [("C", False, 10), ("C", True, 0), ("C", True, 10), ("A", False, 10)]
-      and [j["apply_type"] for j in found if j["job_id"] == "4470004990"] == ["⚡ Easy Apply"], str(steps))
+    found = search()
+check("... it is left to the hourly report, which reads the whole hour", "4470007901" in {j["job_id"] for j in found}
+      and all(window(url) == "r3600" for _, url in Net.calls))
 
 # A posting whose description did not arrive is handed back to the next scan, which asks for it directly.
 POSTED = [(4470005001, 6, False), (4470005002, 9, False)]
@@ -934,19 +964,18 @@ def with_postings(proxy, url):
     return one.answer(proxy, url)
 
 
-def scan(known, caught_up, carried=()):
+def scan(known, carried=()):
     return m.collect_jobs(
         hours=1, target_count=0, delay=0, source="guest", keywords="Python Developer", location="Hyderabad",
         skip_ids=set(known) | {j["job_id"] for j in carried},
-        search_options={"empty_pages_to_stop": 1, "budget_seconds": 60, "known_ids": set(known), "caught_up": caught_up},
+        search_options={"empty_pages_to_stop": 1, "budget_seconds": 60, "known_ids": set(known), "recent_minutes": 30, "in_progress": {}},
         jd_budget_seconds=30, carried=list(carried),
     )
 
 
 setup(with_postings)
-caught_up = {}
 with FakeTime():
-    first = scan(set(), caught_up)
+    first = scan(set())
 check("LinkedIn refuses the descriptions: the postings come back without one",
       sorted(j["job_id"] for j in first) == ["4470005001", "4470005002"] and not any(j["description"] for j in first), str(first)[:200])
 known = set(m.SEARCH_SEEN)
@@ -955,7 +984,7 @@ first[0]["scraped_at"] = (m.datetime.now(m.timezone.utc) - m.timedelta(minutes=3
 too_old = dict(first[1], scraped_at=(m.datetime.now(m.timezone.utc) - m.timedelta(minutes=58)).isoformat())
 setup(with_postings)
 with FakeTime():
-    second = scan(known, caught_up, carried=[first[0], too_old])
+    second = scan(known, carried=[first[0], too_old])
 requests_made = ["posting " + url.rsplit("/", 1)[1] if "/jobPosting/" in url else "search" for _, url in Net.calls]
 check("handed back to the next scan: its description is asked for directly, and the search stays one request",
       requests_made == ["search", "posting 4470005001"] and [j["job_id"] for j in second] == ["4470005001"] and "Django" in second[0]["description"],
