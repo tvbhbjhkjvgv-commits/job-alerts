@@ -10,7 +10,9 @@ trap 'rm -rf "$testdir"' EXIT
 export LOCAL_DATABASE="$testdir/alerts.sqlite3"
 npm --prefix ui ci --ignore-scripts --no-audit --no-fund
 npm --prefix ui run build
-test -s assets/app.js && test -s assets/app.css && test -s assets/pdf.worker.mjs
+test -s assets/app.js
+test -s assets/app.css
+test -s assets/pdf.worker.mjs
 python manage.py check
 python manage.py makemigrations --check --dry-run
 PGHOST='' python manage.py test alerts
