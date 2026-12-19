@@ -1,0 +1,62 @@
+x-app: &app
+  build: .
+  image: job-alerts-app:local
+  env_file: .env
+  environment:
+    PGHOST: db
+    PGDATABASE: alerts
+    PGUSER: alerts
+    REDIS_URL: redis://redis:6379/0
+    DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
+    ALERTS_DEV: "0"
+  restart: unless-stopped
+  depends_on:
+    init:
+      condition: service_completed_successfully
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: alerts
+      POSTGRES_DB: alerts
+      POSTGRES_PASSWORD: ${PGPASSWORD:?Set PGPASSWORD in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U alerts -d alerts"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  init:
+    <<: *app
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["sh","-ec","python manage.py migrate --noinput && python manage.py setup_sources"]
+  web:
+    <<: *app
+    ports:
+      - "127.0.0.1:8000:8000"
+  schedule:
+    <<: *app
+    command: ["celery","-A","alerts.worker:app","beat","-s","/tmp/beat-schedule","--loglevel","INFO"]
+  worker:
+    <<: *app
+    command: ["celery","-A","alerts.worker:app","worker","--queues","celery,mail,match","--concurrency","2","--loglevel","INFO"]
+  collector:
+    <<: *app
+    command: ["celery","-A","alerts.worker:app","worker","--queues","collect","--concurrency","2","--loglevel","INFO"]
+volumes:
+  postgres:

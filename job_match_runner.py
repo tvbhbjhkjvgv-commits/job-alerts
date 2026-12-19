@@ -1556,7 +1556,7 @@ def read_with_brain(jobs: Sequence[Dict[str, Any]], candidate_yoe: float) -> Non
 MIN_SKILLS_FOR_FULL_SCORE = 5
 
 
-def score_job(job: Dict[str, Any]) -> Dict[str, Any]:
+def score_job(job: Dict[str, Any], *, coverage: bool = False) -> Dict[str, Any]:
     """Skill match = skills the candidate has / skills the posting asks for.
 
     Skills found only in the company blurb are ignored, skills found only under nice-to-have count
@@ -1583,8 +1583,12 @@ def score_job(job: Dict[str, Any]) -> Dict[str, Any]:
         (optional_text if optional else required_text).append(text)
     required_skills = set(canonical_skill_hits("\n".join(required_text)))
     optional_skills = set(canonical_skill_hits("\n".join(optional_text)))
+    standalone = required_skills.copy()
+    groups = set()
     for choice in choices:
         optional = pairs[choice["spans"][0][0]][1]
+        if not optional:
+            groups.add(frozenset(choice["skills"]))
         (optional_skills if optional else required_skills).update(choice["have"] or choice["skills"])
     for found in (required_skills, optional_skills):
         if found & set(SQL_ENGINES):
@@ -1607,6 +1611,7 @@ def score_job(job: Dict[str, Any]) -> Dict[str, Any]:
         alternative_skills = {skill for name in fit["alternative_only"] for skill in OTHER_LANGUAGES[name][1]} - CANDIDATE_SKILLS
     required_skills -= alternative_skills
     optional_skills -= alternative_skills
+    before_ai = required_skills.copy()
     _add_brain_skills(job, required_skills, optional_skills, alternative_skills | spare)
 
     weight = {skill: 1.0 for skill in required_skills}
@@ -1622,6 +1627,15 @@ def score_job(job: Dict[str, Any]) -> Dict[str, Any]:
     job["optional_skills"] = sorted(optional_skills)
     job["any_one_of"] = any_one
     job["skill_match_pct"] = round(have / asked * 100) if skills else 0
+    if coverage:
+        # Each explicitly offered set counts once. Keep preferred skills out of the denominator.
+        singles = (standalone & required_skills) | (required_skills - before_ai)
+        groups = {g for g in groups if g and not (g & singles)}
+        groups.update(frozenset([name]) for name in singles)
+        job["required_groups"] = len(groups)
+        job["matched_skills"] = sorted({s for g in groups for s in g if s in CANDIDATE_SKILLS})
+        job["missing_skills"] = sorted(" or ".join(sorted(g)) for g in groups if not g & CANDIDATE_SKILLS)
+        job["skill_match_pct"] = round(100 * (len(groups) - len(job["missing_skills"])) / len(groups)) if groups else None
     return job
 
 
@@ -4133,7 +4147,10 @@ def send_gmail(subject: str, html_body: str, attachment: Path | None = None) -> 
                 server.starttls(context=context)
                 server.ehlo()
                 server.login(sender, app_password)
-                server.send_message(msg)
+                refused = server.send_message(msg)
+                if refused:
+                    LOG.error("SMTP refused %d recipient(s).", len(refused))
+                    return False
             LOG.info("Gmail report successfully sent to %d recipient(s).", len(recipients))
             return True
         except Exception as exc:
@@ -5092,7 +5109,10 @@ def linkedin_places(profile: Dict[str, Any]) -> List[str]:
 _BUILT_IN_ALLOWED_TITLES = ALLOWED_TITLE_PATTERNS
 
 
-def apply_profile(raw: Dict[str, Any]) -> Dict[str, Any]:
+_DEFAULT_PATTERNS = SKILL_PATTERNS.copy()
+
+
+def apply_profile(raw: Dict[str, Any], *, configure_delivery: bool = True) -> Dict[str, Any]:
     """Make this run a run for one candidate. Returns the checked profile."""
     global PROFILE, PYTHON_RULES, MUST_HAVE, AVOID_STACKS, OWN_TITLE_WORDS, ALLOW_REMOTE_INDIA, SENIOR_TITLES_OK, MAIL_EVERY_RUN
     global ROLE_NOTE, ROLE_SHORT, PLACES_NOTE, CANDIDATE_SKILLS, TARGET_CITIES, SEARCH_TERMS, SEARCH_LOCATIONS
@@ -5100,6 +5120,8 @@ def apply_profile(raw: Dict[str, Any]) -> Dict[str, Any]:
     profile = normalise_profile(raw)
     years = profile["experience_years"]
 
+    global SKILL_PATTERNS
+    SKILL_PATTERNS = _DEFAULT_PATTERNS.copy()
     # Skills: the wider vocabulary, plus anything typed by hand as its own words.
     for name, patterns in EXTRA_SKILL_PATTERNS.items():
         # A wider spelling of a built-in skill ("NodeJS" beside "Node.js") is added to it, not swapped for it.
@@ -5141,6 +5163,10 @@ def apply_profile(raw: Dict[str, Any]) -> Dict[str, Any]:
     if profile["fast_alert"]["city"]:
         FAST_ALERT_LOCATION = profile["fast_alert"]["city"]
         HYDERABAD_NAMES = city_names(FAST_ALERT_LOCATION)
+
+    if not configure_delivery:
+        PROFILE = profile
+        return profile
 
     # Who is told. The addresses live only in the candidate's file and in this process.
     MAIL_EVERY_RUN = profile["linkedin"]["mail_every_run"]
@@ -5256,6 +5282,9 @@ def main() -> int:
 
     # Keep only first-time discoveries, so the same job is not reported repeatedly. An opening counts as
     # already reported when its id, the id of one of its copies, or its fingerprint is in the history.
+    if args.dry_run:
+        LOG.info("Dry run: %d eligible job(s). No delivery or history writes.", len(all_found))
+        return 0
     seen_ids = load_seen_ids()
 
     def reported_ids(job: Dict[str, Any]) -> List[str]:
@@ -5339,9 +5368,10 @@ def main() -> int:
         attachment=report_path,
     )
 
-    for job in jobs_to_report:
-        seen_ids.update(x for x in reported_ids(job) if x != SEEN_KEY_PREFIX + "None")
-    save_seen_ids(seen_ids)
+    if mailed:
+        for job in jobs_to_report:
+            seen_ids.update(x for x in reported_ids(job) if x != SEEN_KEY_PREFIX + "None")
+        save_seen_ids(seen_ids)
     LOG.info("Excel report saved: %s", report_path)
     return _exit_code(mailed)
 
@@ -5361,7 +5391,7 @@ def run() -> int:
     except Exception as exc:
         # A crashed run still sends a mail, so a missing hourly mail always means the run never started.
         LOG.exception("Job scan failed.")
-        if PROFILE or not MAIL_EVERY_RUN:
+        if PROFILE or not MAIL_EVERY_RUN or "--dry-run" in sys.argv:
             raise  # the failed run shows on the Actions tab; a candidate is never mailed about it
         failed_at = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %I:%M %p IST")
         send_gmail(

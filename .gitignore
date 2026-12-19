@@ -7,3 +7,13 @@ candidates-data/
 data/seen_job_ids.json
 data/company_portal_state.json
 data/hyderabad_alert_state.json
+
+*.sqlite3*
+staticfiles/
+assets/
+node_modules/
+celerybeat-schedule*
+*.pid
+.venv/
+.ruff_cache/
+data/portal_state/

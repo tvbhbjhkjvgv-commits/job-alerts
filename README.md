@@ -1,5 +1,7 @@
 # Job Alerts
 
+**Multi-user application** — See [PLATFORM.md](PLATFORM.md) for the new Django and React dashboard, local demo, deployment and migration guide. The instructions below describe the legacy GitHub Pages and Actions setup.
+
 Job alerts for several people at once. Each person (a "candidate") has their own skills, roles,
 cities and years of experience, and gets their own mails. Three alerts can be switched on or off
 per candidate:
