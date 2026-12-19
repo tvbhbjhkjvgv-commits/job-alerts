@@ -73,6 +73,14 @@ def eligible(user, ids):
     return matches
 
 
+def versions(matches):
+    """Bind the rendered mail to the rule and listing revisions it describes."""
+    return {
+        str(m.job_id): [m.job_version, m.search_id, m.search_version]
+        for m in matches.values()
+    }
+
+
 @transaction.atomic
 def bundle(user_id):
     profile = (
@@ -106,7 +114,11 @@ def bundle(user_id):
     msg = Message.objects.create(
         user_id=user_id,
         key="digest-" + str(uuid4()),
-        payload={"subject": f"Job alerts · {len(parts)} new matches", "body": text},
+        payload={
+            "subject": f"Job alerts · {len(parts)} new matches",
+            "body": text,
+            "versions": versions(matches),
+        },
     )
     rows.filter(job_id__in=matches.keys()).update(message=msg)
     return msg.pk
@@ -132,8 +144,15 @@ def deliver(pk):
     p = Profile.objects.select_related("user").get(user_id=msg.user_id)
     now = timezone.now()
     ids = set(msg.items.values_list("job_id", flat=True))
-    if not p.active() or (ids and set(eligible(p.user, ids)) != ids):
-        msg.state = "cancelled"
+    snapshot = msg.payload.get("versions")
+    current = eligible(p.user, ids) if ids else {}
+    outdated = (snapshot is not None and snapshot != versions(current)) or set(
+        current
+    ) != ids
+    if not p.active() or outdated:
+        # An earlier attempt may have reached the provider. Never silently
+        # requeue that content with a new provider idempotency key.
+        msg.state = "review" if msg.attempts else "cancelled"
         msg.save(update_fields=["state"])
         if msg.attempts == 0:
             msg.items.update(message=None)

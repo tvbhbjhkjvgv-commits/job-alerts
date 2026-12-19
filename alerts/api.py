@@ -10,11 +10,12 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, OuterRef, Subquery
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt, csrf_protect, ensure_csrf_cookie
+from django.utils.cache import add_never_cache_headers
 from django.views.decorators.http import require_POST
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.response import Response
@@ -25,6 +26,18 @@ from .models import Alert, Event, Feed, JobState, Message, Profile
 from .serializers import Settings, SavedSearch
 from .delivery import transport
 from .matching import live_matches
+
+
+def private_responses(get_response):
+    """Do not reuse one account's dashboard, export or access link after logout."""
+
+    def middleware(request):
+        response = get_response(request)
+        if request.path == "/" or request.path.startswith("/api/"):
+            add_never_cache_headers(response)
+        return response
+
+    return middleware
 
 
 @ensure_csrf_cookie
@@ -87,7 +100,11 @@ def account(request, action):
                 .filter(pk=uid, is_staff=False, profile__isnull=False)
                 .first()
             )
-            if not user or not tokens.check_token(user, token):
+            if (
+                not user
+                or not tokens.check_token(user, token)
+                or (user.profile.verified and not user.is_active)
+            ):
                 return error("Link expired or already used. Request a new one.")
             password = d.get("password")
             if not isinstance(password, str) or not 8 <= len(password) <= 256:
@@ -229,32 +246,55 @@ def searches(request, pk=None):
 
 @api_view(["GET"])
 def matches(request):
+    # Apply owner, status and cursor restrictions before loading any job bodies.
+    # The stable job ID keeps overlapping searches together on a single page.
+    state = JobState.objects.filter(user=request.user, job_id=OuterRef("job_id"))
     rows = (
         live_matches(request.user)
         .select_related("job", "search")
-        .order_by("-job__found", "job_id", "-score")
+        .annotate(my_state=Subquery(state.values("state")[:1]))
+        .order_by("-job_id", "-score", "pk")
     )
     search_key = request.GET.get("search", "")
-    if search_key.isascii() and search_key.isdigit() and len(search_key) < 19:
+    before = request.GET.get("before", "")
+    limit = request.GET.get("limit", "200")
+    for value in [search_key, before, limit]:
+        if value and not (value.isascii() and value.isdigit() and len(value) < 19):
+            return error("Invalid search or page.")
+    if not limit or not 1 <= int(limit) <= 200:
+        return error("Select between 1 and 200 results.")
+    paged = "limit" in request.GET
+    size = int(limit)
+    if before:
+        rows = rows.filter(job_id__lt=int(before))
+    if search_key:
         rows = rows.filter(search_id=int(search_key))
-    states = dict(
-        JobState.objects.filter(user=request.user).values_list("job_id", "state")
-    )
     status = request.GET.get("state", "")
+    if status == "latest":
+        rows = rows.exclude(
+            job_id__in=JobState.objects.filter(
+                user=request.user, state="hidden"
+            ).values("job_id")
+        )
+    elif status in ("saved", "applied", "hidden"):
+        rows = rows.filter(my_state=status)
+    elif status:
+        return error("Unknown job status.")
     results = []
-    seen = set()
+    previous = None
+    next_page = None
     now = timezone.now()
     for m in rows.iterator(chunk_size=200):
-        if m.job_id in seen:
+        if m.job_id == previous:
             continue
         j = m.job
         age = m.search.rules.get("age_hours")
         if age and j.found < now - timedelta(hours=age):
             continue
-        seen.add(j.pk)
-        flag = states.get(j.pk, "")
-        if status and flag != status:
-            continue
+        if len(results) == size:
+            next_page = previous
+            break
+        previous = j.pk
         results.append(
             dict(
                 id=j.pk,
@@ -265,13 +305,13 @@ def matches(request):
                 score=m.score,
                 found=j.found,
                 posted=j.data.get("posted_time", ""),
-                state=flag,
+                state=m.my_state or "",
                 search=m.search.name,
                 **m.reasons,
             )
         )
-        if len(results) >= 200:
-            break
+    if paged:
+        return Response({"results": results, "before": next_page})
     return Response(results)
 
 

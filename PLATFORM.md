@@ -50,6 +50,10 @@ To roll back, disable scheduled delivery, stop the new scheduler and workers, re
 
 ## Validation
 
+For a clean UI build and the full platform suite, install the Python requirements and run `bash tools/verify_platform.sh`. This runs the SQLite tests in isolation. If you set `PGHOST` to a disposable server, it repeats the tests on PostgreSQL. It does not need any production keys.
+
+The dashboard pages through 25 distinct openings at a time. Saved, hidden and applied filters run on the server before pagination. Each scheduled digest records the listing and search revisions it used. The worker discards obsolete unsent content and can rebuild it on the next dispatch. If an earlier attempt may have reached the provider, the message goes to operator review.
+
 ```bash
 export ALERTS_DEV=1
 python manage.py check

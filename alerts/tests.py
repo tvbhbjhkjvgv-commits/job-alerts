@@ -308,3 +308,108 @@ class PlatformTests(TestCase):
             self.assertEqual(original.main(), 0)
             send.assert_not_called()
             save.assert_not_called()
+
+    def test_pagination_and_saved_jobs_are_private_across_searches(self):
+        from .models import JobState
+
+        self.run_feed(*(post(num=n) for n in range(1, 5)))
+        second = Search.objects.create(user=self.a, name="Second", rules=self.rules)
+        refresh_search(self.s.pk)
+        refresh_search(second.pk)
+        ids = list(Job.objects.order_by("-pk").values_list("pk", flat=True))
+        JobState.objects.create(user=self.a, job_id=ids[0], state="hidden")
+        JobState.objects.create(user=self.a, job_id=ids[-1], state="saved")
+        JobState.objects.create(user=self.b, job_id=ids[1], state="saved")
+        url = "/api/matches/"
+        first = self.client.get(url, {"limit": 2, "state": "latest"}).json()
+        self.assertEqual([j["id"] for j in first["results"]], ids[1:3])
+        self.assertEqual(first["results"][0]["state"], "")
+        self.assertEqual(first["before"], ids[2])
+        last = self.client.get(
+            url, {"limit": 2, "state": "latest", "before": first["before"]}
+        ).json()
+        self.assertEqual([j["id"] for j in last["results"]], ids[3:])
+        self.assertIsNone(last["before"])
+        saved = self.client.get(url, {"limit": 1, "state": "saved"}).json()
+        self.assertEqual([j["id"] for j in saved["results"]], ids[3:])
+        self.assertIsNone(saved["before"])
+        for query in (
+            {"limit": 0},
+            {"limit": 201},
+            {"before": "-1"},
+            {"state": "other"},
+        ):
+            self.assertEqual(self.client.get(url, query).status_code, 400)
+
+    def test_sensitive_pages_are_uncacheable_and_logout_revokes_session(self):
+        for path in ["/", "/api/session/", "/api/me/export/", "/api/matches/"]:
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("no-store", response["Cache-Control"])
+            self.assertIn("private", response["Cache-Control"])
+        self.client.post("/api/auth/logout/", {}, content_type="application/json")
+        self.assertIsNone(self.client.get("/api/session/").json()["email"])
+        self.assertEqual(self.client.get("/api/me/export/").status_code, 403)
+
+    def test_reset_link_cannot_reactivate_disabled_verified_account(self):
+        from django.contrib.auth.tokens import default_token_generator
+
+        token = default_token_generator.make_token(self.a)
+        User.objects.filter(pk=self.a.pk).update(is_active=False)
+        response = Client().post(
+            "/api/auth/confirm/",
+            {"code": f"{self.a.pk}.{token}", "password": "Test-only-Demo-0421!"},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.a.refresh_from_db()
+        self.assertFalse(self.a.is_active)
+
+    def test_stale_email_rebuilt_when_an_opening_changes(self):
+        self.match()
+        first = bundle(self.a.pk)
+        self.run_feed(post(body="2+ years of experience. Required skills: Python."))
+        self.assertEqual(refresh_search(self.s.pk), 1)
+        with patch(
+            "alerts.delivery.transport", return_value=("accepted", "fresh")
+        ) as send:
+            deliver(first)
+            send.assert_not_called()
+            self.assertEqual(Message.objects.get(pk=first).state, "cancelled")
+            second = bundle(self.a.pk)
+            self.assertIsNotNone(second)
+            self.assertEqual(deliver(second), "accepted")
+            send.assert_called_once()
+
+    def test_unknown_delivery_does_not_requeue_after_unsubscribe(self):
+        self.match()
+        pk = bundle(self.a.pk)
+        with patch("alerts.delivery.transport", return_value=("unknown", None)) as send:
+            self.assertEqual(deliver(pk), "unknown")
+            Profile.objects.filter(user=self.a).update(enabled=False)
+            Message.objects.filter(pk=pk).update(retry_at=timezone.now())
+            deliver(pk)
+            self.assertEqual(Message.objects.get(pk=pk).state, "review")
+            Profile.objects.filter(user=self.a).update(enabled=True)
+            self.assertIsNone(bundle(self.a.pk))
+            send.assert_called_once()
+
+    def test_quiet_hours_hold_queued_messages_until_allowed(self):
+        self.match()
+        pk = bundle(self.a.pk)
+        Profile.objects.filter(user=self.a).update(
+            zone="UTC", quiet_start=22, quiet_end=7
+        )
+        midnight = (timezone.now() + timedelta(days=1)).replace(hour=0, minute=0)
+        with patch(
+            "alerts.delivery.transport", return_value=("accepted", "later")
+        ) as send:
+            with patch("alerts.delivery.timezone.now", return_value=midnight):
+                deliver(pk)
+                send.assert_not_called()
+            with patch(
+                "alerts.delivery.timezone.now",
+                return_value=midnight + timedelta(hours=7),
+            ):
+                self.assertEqual(deliver(pk), "accepted")
+                send.assert_called_once()

@@ -41,12 +41,12 @@ const stamp = (x) =>
     : "Waiting for first scan";
 const flatten = (o) =>
   typeof o === "string" ? o : Object.values(o).map(flatten).join(" ");
-async function api(path, data, method = data ? "POST" : "GET") {
+async function api(path, data, method = data ? "POST" : "GET", query = "") {
   const csrftoken = document.cookie
     .split("; ")
     .find((v) => v.startsWith("csrftoken="))
     ?.split("=")[1];
-  const r = await fetch("/api/" + path + "/", {
+  const r = await fetch("/api/" + path + "/" + query, {
     method,
     headers: {
       "Content-Type": "application/json",
@@ -561,23 +561,38 @@ function Searches({ user, draft, run, go }) {
 }
 function Listings({ user, run, go }) {
   const [filter, set] = state("");
-  const [jobs, load] = state(null);
+  const [cursors, move] = state([]);
+  const [page, load] = state(null);
+  const before = cursors.at(-1);
   useEffect(() => {
     let current = true;
-    api("matches")
+    const query = new URLSearchParams({
+      state: filter || "latest",
+      limit: "25",
+    });
+    if (before) query.set("before", before);
+    api("matches", null, "GET", "?" + query)
       .then((rows) => {
         if (current) load(rows);
       })
-      .catch(() => load(false));
+      .catch(() => {
+        if (current) load(false);
+      });
     return () => {
       current = false;
     };
-  }, [user]);
-  if (jobs === null) return <CircularProgress />;
-  if (!jobs)
+  }, [user, filter, before]);
+  if (page === null) return <CircularProgress />;
+  if (!page)
     return (
       <Alert severity="error">Unable to load matches. Please refresh.</Alert>
     );
+  function navigate(next) {
+    move(next);
+    load(null);
+    window.scrollTo(0, 0);
+  }
+  const jobs = page.results;
   return (
     <>
       <div className="row">
@@ -585,7 +600,12 @@ function Listings({ user, run, go }) {
           {["", "saved", "applied", "hidden"].map((k) => (
             <Button
               key={k}
-              onClick={() => set(k)}
+              onClick={() => {
+                if (k !== filter) {
+                  set(k);
+                  navigate([]);
+                }
+              }}
               variant={k === filter ? "contained" : "text"}
             >
               {k ? k[0].toUpperCase() + k.slice(1) : "Latest"}
@@ -594,69 +614,82 @@ function Listings({ user, run, go }) {
         </div>
         <Button onClick={() => go("Searches")}>Manage searches →</Button>
       </div>
-      {jobs
-        .filter((j) => (filter ? j.state === filter : j.state !== "hidden"))
-        .map((j) => (
-          <article className="panel" key={j.id}>
-            <div className="row">
-              <div>
-                <small>
-                  {j.company} · {j.location}
-                </small>
-                <h2>{j.title}</h2>
-              </div>
-              <b className="score">{j.score}% coverage</b>
+      {jobs.map((j) => (
+        <article className="panel" key={j.id}>
+          <div className="row">
+            <div>
+              <small>
+                {j.company} · {j.location}
+              </small>
+              <h2>{j.title}</h2>
             </div>
-            <p>
-              {j.search} · Experience {j.experience} ·{" "}
-              {j.posted ? "Listed " + j.posted : "Found " + stamp(j.found)}
-            </p>
-            <p>
-              Matched {j.matched_skills.join(", ") || "none"}{" "}
-              {j.required_groups < 3 ? "· Limited evidence" : ""}
-            </p>
-            {j.missing_skills.length > 0 && (
-              <p>Missing {j.missing_skills.join(", ")}</p>
-            )}
-            <div className="row">
-              <Button
-                variant="contained"
-                href={j.url}
-                target="_blank"
-                rel="noreferrer"
-              >
-                View opening ↗
-              </Button>
-              <div>
-                {Object.entries({
-                  saved: "Save",
-                  applied: "Applied",
-                  hidden: "Hide",
-                }).map(([s, t]) => (
-                  <Button
-                    key={s}
-                    onClick={() =>
-                      run(
-                        () =>
-                          api(
-                            "jobs/" + j.id,
-                            { state: j.state === s ? "" : s },
-                            "PUT",
-                          ),
-                        "Status updated.",
-                      )
-                    }
-                  >
-                    {j.state === s ? "Undo " + t.toLowerCase() : t}
-                  </Button>
-                ))}
-              </div>
+            <b className="score">{j.score}% coverage</b>
+          </div>
+          <p>
+            {j.search} · Experience {j.experience} ·{" "}
+            {j.posted ? "Listed " + j.posted : "Found " + stamp(j.found)}
+          </p>
+          <p>
+            Matched {j.matched_skills.join(", ") || "none"}{" "}
+            {j.required_groups < 3 ? "· Limited evidence" : ""}
+          </p>
+          {j.missing_skills.length > 0 && (
+            <p>Missing {j.missing_skills.join(", ")}</p>
+          )}
+          <div className="row">
+            <Button
+              variant="contained"
+              href={j.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              View opening ↗
+            </Button>
+            <div>
+              {Object.entries({
+                saved: "Save",
+                applied: "Applied",
+                hidden: "Hide",
+              }).map(([s, t]) => (
+                <Button
+                  key={s}
+                  onClick={() =>
+                    run(
+                      () =>
+                        api(
+                          "jobs/" + j.id,
+                          { state: j.state === s ? "" : s },
+                          "PUT",
+                        ),
+                      "Status updated.",
+                    )
+                  }
+                >
+                  {j.state === s ? "Undo " + t.toLowerCase() : t}
+                </Button>
+              ))}
             </div>
-          </article>
-        ))}
-      {!jobs.some((j) =>
-        filter ? j.state === filter : j.state !== "hidden",
-      ) && (
+          </div>
+        </article>
+      ))}
+      {(cursors.length > 0 || page.before) && (
+        <div className="row">
+          <Button
+            disabled={!cursors.length}
+            onClick={() => navigate(cursors.slice(0, -1))}
+          >
+            Previous
+          </Button>
+          <span>Page {cursors.length + 1}</span>
+          <Button
+            disabled={!page.before}
+            onClick={() => navigate([...cursors, page.before])}
+          >
+            Next
+          </Button>
+        </div>
+      )}
+      {!jobs.length && (
         <div className="panel">
           <h2>{filter ? "Nothing here yet" : "Waiting for matches"}</h2>
           <p>
@@ -819,9 +852,9 @@ function App() {
             ) : page === "Searches" ? (
               <Searches {...props} />
             ) : page === "Alerts" ? (
-              <History user={user} />
+              <History key={user.email} user={user} />
             ) : (
-              <Listings {...props} />
+              <Listings key={user.email} {...props} />
             )}
           </main>
         </>
