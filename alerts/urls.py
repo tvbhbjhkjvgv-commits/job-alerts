@@ -1,8 +1,12 @@
 from django.urls import path
 from . import api
+from .locations import suggestions
+from .naukri import imports
 from .admin import operations
 
 urlpatterns = [
+    path("api/naukri/", imports),
+    path("api/suggestions/<str:kind>/", suggestions),
     path("", api.index),
     path("health/", api.health),
     path("admin/", operations.urls),

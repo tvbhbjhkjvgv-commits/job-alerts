@@ -12,6 +12,7 @@
     "esbuild": "^0.27.7",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^5.7.284",
+    "postal-mime": "4.2.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   }

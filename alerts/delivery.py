@@ -9,6 +9,7 @@ from django.utils import timezone
 from django.conf import settings
 from django.core import signing, mail
 from .models import Alert, Attempt, JobState, Message, Profile
+from .quality import fresh
 from .matching import live_matches
 
 
@@ -66,8 +67,7 @@ def eligible(user, ids):
     )
     matches = {}
     for m in rows:
-        age = m.search.rules.get("age_hours")
-        if age and m.job.found < timezone.now() - timedelta(hours=age):
+        if not fresh(m.job, m.search.rules, timezone.now()):
             continue
         matches.setdefault(m.job_id, m)
     return matches

@@ -54,7 +54,13 @@ services:
     command: ["celery","-A","alerts.worker:app","beat","-s","/tmp/beat-schedule","--loglevel","INFO"]
   worker:
     <<: *app
-    command: ["celery","-A","alerts.worker:app","worker","--queues","celery,mail,match","--concurrency","2","--loglevel","INFO"]
+    command: ["celery","-A","alerts.worker:app","worker","--queues","celery","--concurrency","1","--loglevel","INFO"]
+  matcher:
+    <<: *app
+    command: ["celery","-A","alerts.worker:app","worker","--queues","match","--concurrency","2","--loglevel","INFO"]
+  mailer:
+    <<: *app
+    command: ["celery","-A","alerts.worker:app","worker","--queues","mail","--concurrency","2","--loglevel","INFO"]
   collector:
     <<: *app
     command: ["celery","-A","alerts.worker:app","worker","--queues","collect","--concurrency","2","--loglevel","INFO"]

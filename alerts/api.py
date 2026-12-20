@@ -25,6 +25,7 @@ from standardwebhooks.webhooks import Webhook, WebhookVerificationError
 from .models import Alert, Event, Feed, JobState, Message, Profile
 from .serializers import Settings, SavedSearch
 from .delivery import transport
+from .quality import fresh
 from .matching import live_matches
 
 
@@ -211,7 +212,9 @@ def profile(request):
     s = Settings(p, data=request.data, partial=True)
     s.is_valid(raise_exception=True)
     s.save()
-    request.user.searches.update(checked=None, revision=F("revision") + 1)
+    request.user.searches.update(
+        checked=None, leased_until=None, revision=F("revision") + 1
+    )
     Alert.objects.filter(user=request.user, message=None).delete()
     return Response(s.data)
 
@@ -239,6 +242,7 @@ def searches(request, pk=None):
     s.save(
         user=request.user,
         checked=None,
+        leased_until=None,
         revision=instance.revision + 1 if instance else 1,
     )
     return Response(s.data)
@@ -288,8 +292,7 @@ def matches(request):
         if m.job_id == previous:
             continue
         j = m.job
-        age = m.search.rules.get("age_hours")
-        if age and j.found < now - timedelta(hours=age):
+        if not fresh(j, m.search.rules, now):
             continue
         if len(results) == size:
             next_page = previous
@@ -305,6 +308,7 @@ def matches(request):
                 score=m.score,
                 found=j.found,
                 posted=j.data.get("posted_time", ""),
+                source="Naukri · private" if j.owner_id else "Company careers",
                 state=m.my_state or "",
                 search=m.search.name,
                 **m.reasons,

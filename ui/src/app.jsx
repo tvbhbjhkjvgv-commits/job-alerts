@@ -1,3 +1,4 @@
+import { Naukri } from "./Naukri";
 import React, { useState as state, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -15,6 +16,7 @@ import {
 import catalog from "../../docs/data.js";
 import { extract } from "./resume";
 import "./app.css";
+import { Regions, Tokens, Sources, regionName } from "./Discovery";
 const theme = createTheme({
   palette: { primary: { main: "#126259" }, error: { main: "#a83930" } },
   typography: {
@@ -305,18 +307,31 @@ function Profile({ user, run, go, setDraft }) {
           inputProps: { step: "any", min: 0, max: 50 },
         })}
       </div>
-      {field("skills", "Skills, separated by commas", {
-        multiline: true,
-        minRows: 3,
-        required: true,
-      })}
+      <Tokens
+        label="Skills"
+        kind="skills"
+        value={list(v.skills)}
+        change={(items) => set({ ...v, skills: items.join(", ") })}
+      />
+      <Sources />
       <h3>Email preferences</h3>
       <Check
         label="Enable alerts"
         checked={v.enabled}
         change={(enabled) => set({ ...v, enabled })}
       />
-      {field("zone", "Time zone, e.g. Asia/Kolkata", { required: true })}
+      <Autocomplete
+        size="small"
+        disableClearable
+        options={
+          Intl.supportedValuesOf?.("timeZone")
+            ?.concat(["UTC", "Asia/Kolkata"])
+            .filter((x, i, a) => a.indexOf(x) === i) || ["UTC", "Asia/Kolkata"]
+        }
+        value={v.zone}
+        onChange={(_, zone) => set({ ...v, zone })}
+        renderInput={(p) => <TextField {...p} label="Time zone" />}
+      />
       <div className="grid">
         {["quiet_start", "quiet_end"].map((k, i) => (
           <React.Fragment key={k}>
@@ -359,7 +374,12 @@ function Editor({ item, draft, run, close, feeds }) {
   );
   const r = item?.rules || {};
   const [rules, edit] = state({
-    remote_india: true,
+    regions: r.regions || [
+      { country: "IN", cities: r.cities || draft?.cities || [] },
+    ],
+    remote_scope: r.remote_india === false ? "same" : "country",
+    max_posted_days: 0,
+    min_evidence: 1,
     min_match: 60,
     age_hours: 0,
     mode: "",
@@ -367,7 +387,7 @@ function Editor({ item, draft, run, close, feeds }) {
     python_rules: draft?.pythonRules || false,
     ...r,
     roles: (r.roles || draft?.roles || []).join(", "),
-    cities: (r.cities || draft?.cities || []).join(", "),
+
     must_have: (r.must_have || []).join(", "),
     exclude_title_words: (r.exclude_title_words || []).join(", "),
   });
@@ -395,7 +415,11 @@ function Editor({ item, draft, run, close, feeds }) {
     e.preventDefault();
     run(async () => {
       const vals = { ...rules };
-      for (const k of ["roles", "cities", "must_have", "exclude_title_words"])
+      if (vals.mode === "remote" && vals.remote_scope === "off")
+        vals.remote_scope = "same";
+      vals.cities = vals.regions.flatMap((r) => r.cities);
+      delete vals.remote_india;
+      for (const k of ["roles", "must_have", "exclude_title_words"])
         vals[k] = list(vals[k]);
       await api(
         item ? "searches/" + item.id : "searches",
@@ -418,31 +442,51 @@ function Editor({ item, draft, run, close, feeds }) {
         value={form.name}
         onChange={(e) => set({ ...form, name: e.target.value })}
       />
-      {field("roles", "Job titles, separated by commas", {
-        required: true,
-        placeholder: "Python Developer, AI Engineer",
-      })}
+      <Tokens
+        label="Job titles"
+        kind="titles"
+        value={list(rules.roles)}
+        change={(items) => update("roles")(items.join(", "))}
+        placeholder="Python Developer, AI Engineer"
+      />
+      <Regions value={rules.regions} change={update("regions")} />
       <div className="grid">
-        {field("cities", "Cities, separated by commas")}{" "}
         {select("mode", "Work mode", {
           "": "Any",
-          remote: "Remote",
-          hybrid: "Hybrid",
-          "on-site": "On-site",
+          remote: "Remote only",
+          hybrid: "Hybrid only",
+          "on-site": "On-site only",
         })}
+        {(!rules.mode || rules.mode === "remote") &&
+          select("remote_scope", "Remote eligibility", {
+            same: "Selected cities or countries",
+            country: "Anywhere in selected countries",
+            worldwide: "Selected countries + worldwide",
+            only_global: "Worldwide remote only",
+            ...(!rules.mode ? { off: "Exclude remote roles" } : {}),
+          })}
       </div>
-      <Check
-        label="Also include remote roles open to India"
-        checked={rules.remote_india}
-        change={update("remote_india")}
-      />
+      <small>
+        Worldwide remote requires an explicit global location. A country-only
+        posting must match a selected country. Availability varies by employer.
+      </small>
       <div className="grid">
-        {field("must_have", "Required keywords, comma-separated")}
+        <Tokens
+          label="Required skills"
+          kind="skills"
+          value={list(rules.must_have)}
+          change={(items) => update("must_have")(items.join(", "))}
+        />
         {select("must_mode", "Require", {
           any: "Any keyword",
           all: "All keywords",
         })}
-        {field("exclude_title_words", "Exclude title words")}
+        <Tokens
+          label="Exclude title words"
+          kind="titles"
+          value={list(rules.exclude_title_words)}
+          change={(items) => update("exclude_title_words")(items.join(", "))}
+        />
         {field("min_match", "Minimum coverage (%)", {
           type: "number",
           required: true,
@@ -463,11 +507,32 @@ function Editor({ item, draft, run, close, feeds }) {
         />
       )}
       <Choices
-        label="Companies (empty includes all enabled sources)"
+        label="Company or source (all by default)"
         options={companies}
         value={rules.companies}
         change={update("companies")}
       />
+      <div className="grid">
+        {select("max_posted_days", "Employer posting date", {
+          0: "Any date",
+          1: "Past day",
+          3: "Past 3 days",
+          7: "Past 7 days",
+          14: "Past 14 days",
+          30: "Past 30 days",
+        })}
+        {select("min_evidence", "Minimum required skill groups", {
+          1: "1 or more",
+          2: "2 or more",
+          3: "3 or more",
+          5: "5 or more",
+        })}
+      </div>
+      <small>
+        A posting date filter excludes undated jobs. The discovery filter uses
+        the first time we saw the job.
+      </small>
+      <Sources />
       <div className="grid">
         {field("age_hours", "Hours since discovery (0 for all)", {
           type: "number",
@@ -526,8 +591,21 @@ function Searches({ user, draft, run, go }) {
             <Chip label={s.enabled ? s.frequency : "Paused"} />
           </div>
           <p>
-            {s.rules.roles.join(", ")} · {s.rules.cities.join(", ")} ·{" "}
-            {s.rules.min_match}% minimum
+            {s.rules.roles.join(", ")} ·{" "}
+            {s.rules.regions
+              ?.map(
+                (r) =>
+                  regionName(r.country) +
+                  (r.cities?.length || r.areas?.length
+                    ? " (" +
+                      [...(r.cities || []), ...(r.areas || [])].join(", ") +
+                      ")"
+                    : ""),
+              )
+              .join(" · ") ||
+              s.rules.cities.join(", ") ||
+              "Remote India"}{" "}
+            · {s.rules.min_match}% minimum
           </p>
           <p>{stamp(s.checked)}</p>
           <Button onClick={() => set(s)}>Edit</Button>
@@ -619,7 +697,7 @@ function Listings({ user, run, go }) {
           <div className="row">
             <div>
               <small>
-                {j.company} · {j.location}
+                {j.company} · {j.location} · {j.source}
               </small>
               <h2>{j.title}</h2>
             </div>
@@ -633,6 +711,9 @@ function Listings({ user, run, go }) {
             Matched {j.matched_skills.join(", ") || "none"}{" "}
             {j.required_groups < 3 ? "· Limited evidence" : ""}
           </p>
+          {j.optional_skills?.length > 0 && (
+            <p>Preferred {j.optional_skills.join(", ")}</p>
+          )}
           {j.missing_skills.length > 0 && (
             <p>Missing {j.missing_skills.join(", ")}</p>
           )}
@@ -823,18 +904,20 @@ function App() {
               />
             </div>
             <nav>
-              {["Matches", "Searches", "Alerts", "Profile"].map((k) => (
-                <button
-                  className={page === k ? "active" : ""}
-                  key={k}
-                  onClick={() => {
-                    go(k);
-                    set(null);
-                  }}
-                >
-                  {k}
-                </button>
-              ))}
+              {["Matches", "Searches", "Naukri", "Alerts", "Profile"].map(
+                (k) => (
+                  <button
+                    className={page === k ? "active" : ""}
+                    key={k}
+                    onClick={() => {
+                      go(k);
+                      set(null);
+                    }}
+                  >
+                    {k}
+                  </button>
+                ),
+              )}
             </nav>
             {!user.active && (
               <Alert severity="warning">
@@ -847,7 +930,9 @@ function App() {
                 No sources are enabled yet. You can still set up your searches.
               </Alert>
             )}
-            {page === "Profile" ? (
+            {page === "Naukri" ? (
+              <Naukri key={user.email} api={api} user={user} go={go} />
+            ) : page === "Profile" ? (
               <Profile {...props} />
             ) : page === "Searches" ? (
               <Searches {...props} />

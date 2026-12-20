@@ -7,6 +7,7 @@ from django.db.models import Q
 import logging
 from django.db import transaction
 from django.utils import timezone
+from .locations import COUNTRIES
 import company_portals as cp
 from .models import Feed, Job, Scan, Search
 
@@ -16,6 +17,15 @@ _reader_lock = Lock()
 COMPLETE_BOARDS = {
     k for k, _, system, _ in cp.BOARDS if system in ("greenhouse", "lever", "ashby")
 }
+
+
+def board_place(place, country=""):
+    text = " ".join(str(place or "").split())
+    country = str(country or "").strip()
+    name = COUNTRIES.get(country.upper(), country)
+    if name and name.casefold() not in text.casefold():
+        return f"{text}, {name}" if text else name
+    return text
 
 
 def read_source(key):
@@ -40,6 +50,9 @@ def read_source(key):
     years = sorted({y for _, y in prefs})
     site = cp.Site(roles, years[0])
     site.candidate_years = years
+    # Only the web application opts into multi-country board readers.
+    if any(r.get("regions") for r, _ in prefs):
+        site.board_place = board_place
     with _reader_lock:
         previous = cp.SEARCH_CITIES
         try:
@@ -83,7 +96,12 @@ def read_source(key):
 
 def normalize(item):
     row = {k: v for k, v in item.items() if not k.startswith("_")}
-    url = urlsplit(row.get("job_url") or "")
+    try:
+        url = urlsplit(row.get("job_url") or "")
+        if url.port not in (None, 443):
+            return
+    except (TypeError, ValueError, AttributeError):
+        return
     if url.scheme != "https" or not url.hostname or url.username or url.password:
         return
     if not all(
@@ -129,7 +147,10 @@ def synchronize(key, reader=None):
             if not valid:
                 raise ValueError("Empty or malformed response")
             # Enrich each changed public posting once, even across matching accounts.
-            old = {j.native_id: j for j in Job.objects.filter(feed=feed)}
+            old = {
+                j.native_id: j
+                for j in Job.objects.filter(feed=feed, native_id__in=valid)
+            }
             changed = []
             for ident, row in valid.items():
                 if (

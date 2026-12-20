@@ -187,3 +187,31 @@ nav .active {
     font-size: 13px;
   }
 }
+.areas {
+  border: 1px solid #d9e6e1;
+  border-radius: 14px;
+  padding: 18px;
+  background: #f7faf8;
+}
+.areas .grid,
+.region,
+.region > div,
+.grid > div,
+.MuiAutocomplete-root {
+  min-width: 0;
+}
+.areas h3 {
+  margin: 0;
+}
+.region .grid {
+  align-items: flex-start;
+}
+small a {
+  color: #126259;
+}
+.MuiAutocomplete-root .MuiOutlinedInput-root {
+  background: white;
+}
+nav {
+  overflow-x: auto;
+}

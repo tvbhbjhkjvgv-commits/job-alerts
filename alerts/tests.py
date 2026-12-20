@@ -413,3 +413,325 @@ class PlatformTests(TestCase):
             ):
                 self.assertEqual(deliver(pk), "accepted")
                 send.assert_called_once()
+
+    def test_international_country_city_and_modes(self):
+        from .matching import refresh_many
+
+        self.s.rules.update(
+            regions=[
+                {"country": "GB", "cities": ["London"]},
+                {"country": "CA", "cities": []},
+            ],
+            remote_scope="country",
+        )
+        self.s.save()
+        self.run_feed(
+            *(
+                post(location=place, num=n)
+                for n, place in enumerate(
+                    [
+                        "London, United Kingdom",
+                        "Manchester, United Kingdom",
+                        "Remote, United Kingdom",
+                        "Remote, United States",
+                        "Remote worldwide",
+                        "Toronto, Canada",
+                        "Sydney, Australia",
+                        "London, Ontario, Canada",
+                    ]
+                )
+            )
+        )
+        self.assertEqual(refresh_many([self.s.pk]), 4)
+        self.assertEqual(
+            set(Match.objects.values_list("job__native_id", flat=True)),
+            {"okta:0", "okta:2", "okta:5", "okta:7"},
+        )
+        self.s.rules.update(
+            regions=[{"country": "GB", "cities": ["London"]}],
+            remote_scope="same",
+            mode="remote",
+        )
+        self.s.revision += 1
+        self.s.checked = None
+        self.s.save()
+        self.assertEqual(refresh_search(self.s.pk), 0)
+        self.s.rules["remote_scope"] = "only_global"
+        self.s.revision += 1
+        self.s.checked = None
+        self.s.save()
+        self.assertEqual(refresh_search(self.s.pk), 1)
+        self.assertEqual(Match.objects.get().job.native_id, "okta:4")
+
+    def test_register_worldwide_search_without_city(self):
+        payload = {
+            "name": "Global",
+            "rules": {"roles": ["Python Developer"], "regions": [{"country": "*"}]},
+        }
+        r = self.client.post("/api/searches/", payload, content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.run_feed(post(location="Tokyo, Japan"))
+        self.assertEqual(refresh_search(r.json()["id"]), 1)
+        payload["rules"]["regions"] = [{"country": "ZZ"}]
+        self.assertEqual(
+            self.client.post(
+                "/api/searches/", payload, content_type="application/json"
+            ).status_code,
+            400,
+        )
+
+    def test_naukri_private_data_and_owner_deletion(self):
+        from .matching import refresh_many
+
+        other = Search.objects.create(user=self.b, name="same", rules=self.rules)
+        path = "/api/naukri/"
+        data = {
+            "url": "https://www.naukri.com/job-listings-python-developer-181226019834?tracking=abc",
+            "title": "Python Developer",
+            "company": "Example",
+            "location": "Hyderabad, India",
+            "description": "2+ years of experience. Required skills: Python and FastAPI.",
+        }
+        result = self.client.post(path, data, content_type="application/json")
+        self.assertEqual(result.status_code, 201, result.content)
+        self.assertFalse(
+            self.client.post(path, data, content_type="application/json").json()[
+                "changed"
+            ]
+        )
+        self.assertNotIn("tracking", Job.objects.get().url)
+        self.assertEqual(refresh_many([self.s.pk, other.pk]), 1)
+        self.assertEqual(Alert.objects.get().user_id, self.a.pk)
+        self.client.force_login(self.b)
+        self.assertEqual(self.client.get(path).json(), [])
+        self.assertEqual(self.client.get("/api/matches/").json(), [])
+        self.assertEqual(
+            self.client.delete(
+                path, {"id": result.json()["id"]}, content_type="application/json"
+            ).status_code,
+            404,
+        )
+        self.client.force_login(self.a)
+        self.assertEqual(
+            self.client.delete(
+                path, {"id": result.json()["id"]}, content_type="application/json"
+            ).status_code,
+            200,
+        )
+        self.assertFalse(Job.objects.exists())
+
+    def test_import_rejects_non_naukri_destinations_and_fees(self):
+        row = dict(
+            title="Python Developer",
+            company="Example",
+            location="London",
+            description="Required skills: Python and FastAPI. Pay a registration fee.",
+        )
+        for url in [
+            "https://example.com/job-listings-python-1234567890",
+            "https://www.naukri.com/login",
+            "https://www.naukri.com/job-listings-python-1234567890",
+        ]:
+            self.assertEqual(
+                self.client.post(
+                    "/api/naukri/", dict(row, url=url), content_type="application/json"
+                ).status_code,
+                400,
+            )
+        self.assertFalse(Job.objects.exists())
+
+    def test_quality_and_posted_age(self):
+        self.s.rules.update(min_evidence=2, max_posted_days=7)
+        self.s.save()
+        now = timezone.now().date()
+        rows = []
+        for i, body in enumerate(
+            [
+                "This job is now closed.",
+                "Pay a registration fee.",
+                "We never ask you to pay a registration fee.",
+                "Valid job.",
+                "Valid role.",
+                "",
+                "Good role.",
+            ]
+        ):
+            item = post(
+                num=i,
+                body="2+ years of experience. Required skills: Python"
+                + (" and FastAPI" if i != 6 else "")
+                + ". "
+                + body,
+            )
+            item["posted_time"] = (
+                "" if i == 4 else str(now - timedelta(days=20 if i == 3 else 1))
+            )
+            rows.append(item)
+        self.run_feed(*rows)
+        self.assertEqual(refresh_search(self.s.pk), 2)
+        self.assertEqual(
+            set(Match.objects.values_list("job__native_id", flat=True)),
+            {"okta:2", "okta:5"},
+        )
+
+    def test_scheduler_lease_and_recovery(self):
+        from .tasks import schedule_matches, refresh_batch
+
+        with patch.object(refresh_batch, "delay") as queue:
+            schedule_matches()
+            schedule_matches()
+            queue.assert_called_once_with([self.s.pk])
+            Search.objects.filter(pk=self.s.pk).update(
+                leased_until=timezone.now() - timedelta(seconds=1)
+            )
+            schedule_matches()
+            self.assertEqual(queue.call_count, 2)
+
+    def test_public_suggestions_require_session_filter_country_and_cache(self):
+        from .locations import COUNTRIES
+
+        url = "/api/suggestions/cities/?q=London&country=GB"
+        self.assertEqual(Client().get(url).status_code, 403)
+        with patch("alerts.locations.requests.get") as remote:
+            remote.return_value.json.return_value = {
+                "results": [
+                    {"country_code": cc, "name": "London", "feature_code": "PPL"}
+                    for cc in ["GB", "CA"]
+                ]
+            }
+            for _ in range(2):
+                self.assertEqual(self.client.get(url).json()["items"][0], "London")
+            self.assertEqual(remote.call_count, 1)
+            self.assertNotIn(self.a.email, str(remote.call_args))
+        self.assertEqual(len(COUNTRIES), 249)
+
+    def test_global_reader_opt_in_preserves_default(self):
+        from company_portals import _read_greenhouse
+        from .collection import board_place
+        from types import SimpleNamespace
+
+        reader = SimpleNamespace(
+            json=lambda *a: {
+                "jobs": [
+                    {
+                        "title": "Python Developer",
+                        "location": {"name": "Toronto, Canada"},
+                        "absolute_url": "https://example.org/jobs/42",
+                        "id": "42",
+                        "content": "Python",
+                    }
+                ]
+            }
+        )
+        self.assertEqual(_read_greenhouse(reader, "company", "Example", "board"), [])
+        reader.board_place = board_place
+        self.assertEqual(
+            _read_greenhouse(reader, "company", "Example", "board")[0]["location"],
+            "Toronto, Canada",
+        )
+
+    def test_private_import_and_new_regions_preserve_yoe(self):
+        self.s.rules.update(regions=[{"country": "GB", "cities": []}])
+        self.s.save()
+        self.run_feed(
+            post(
+                location="London, UK",
+                body="0-2 years of experience. Required skills: Python and FastAPI.",
+            )
+        )
+        self.assertEqual(refresh_search(self.s.pk), 0)
+        Profile.objects.filter(user=self.a).update(experience_years=2)
+        Search.objects.filter(pk=self.s.pk).update(checked=None)
+        self.assertEqual(refresh_search(self.s.pk), 1)
+
+    def test_queued_mail_batches_are_deduplicated(self):
+        from .tasks import dispatch, prepare_mail, send
+
+        self.match()
+        with patch.object(prepare_mail, "delay") as queue:
+            dispatch()
+            dispatch()
+            queue.assert_called_once()
+            ids, key = queue.call_args.args
+        self.assertEqual(ids, [self.a.pk])
+        with patch.object(send, "delay") as relay:
+            prepare_mail(ids, key)
+            prepare_mail(ids, key)
+            relay.assert_called_once()
+            self.assertEqual(Message.objects.count(), 1)
+
+    def test_city_directory_offline_and_location_collisions(self):
+        from .locations import country_codes
+        import requests
+
+        with patch("alerts.locations.requests.get", side_effect=requests.Timeout):
+            self.assertEqual(
+                len(self.client.get("/api/suggestions/countries/").json()["items"]), 249
+            )
+            data = self.client.get(
+                "/api/suggestions/cities/?q=London&country=GB"
+            ).json()
+            self.assertTrue(data["offline"])
+            self.assertIn("London", data["items"])
+        self.assertIn("US", country_codes("San Francisco, CA"))
+        self.assertNotIn("CA", country_codes("San Francisco, CA"))
+
+    def test_account_throttle_still_applies_in_normal_settings(self):
+        caller = Client()
+        with self.settings(DEBUG=True):
+            for i in range(15):
+                self.assertEqual(
+                    caller.post(
+                        "/api/auth/reset/",
+                        {"email": f"no{i}@example.org"},
+                        content_type="application/json",
+                    ).status_code,
+                    200,
+                )
+            self.assertEqual(
+                caller.post(
+                    "/api/auth/reset/",
+                    {"email": "no@example.org"},
+                    content_type="application/json",
+                ).status_code,
+                429,
+            )
+
+    def test_region_uses_explicit_area_and_country(self):
+        self.s.rules.update(
+            regions=[{"country": "US", "cities": [], "areas": ["King County"]}]
+        )
+        self.s.save()
+        self.run_feed(
+            post(location="Seattle, King County, United States"),
+            post(location="Austin, Texas, USA", num=2),
+            post(location="King County, Canada", num=3),
+        )
+        self.assertEqual(refresh_search(self.s.pk), 1)
+        self.assertIn("Seattle", Match.objects.get().job.location)
+
+    def test_suggestions_do_not_mix_different_countries(self):
+        with patch("alerts.locations.requests.get") as remote:
+            remote.return_value.json.return_value = {
+                "results": [
+                    {
+                        "name": "London",
+                        "country_code": "GB",
+                        "feature_code": "PPL",
+                        "admin2": "Greater London",
+                    },
+                    {
+                        "name": "London",
+                        "country_code": "CA",
+                        "feature_code": "PPL",
+                        "admin2": "London Canada",
+                    },
+                ]
+            }
+            self.assertEqual(
+                self.client.get("/api/suggestions/areas/?q=London&country=GB").json()[
+                    "items"
+                ],
+                ["Greater London"],
+            )
+            self.assertEqual(remote.call_args.kwargs["params"]["countryCode"], "GB")

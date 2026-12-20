@@ -104,6 +104,8 @@ CELERY_BEAT_SCHEDULE = {
 CELERY_TASK_ROUTES = {
     "alerts.tasks.collect": {"queue": "collect"},
     "alerts.tasks.refresh": {"queue": "match"},
+    "alerts.tasks.refresh_batch": {"queue": "match"},
+    "alerts.tasks.prepare_mail": {"queue": "mail"},
     "alerts.tasks.send": {"queue": "mail"},
 }
 SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = SECURE_SSL_REDIRECT = not DEBUG

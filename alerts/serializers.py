@@ -1,6 +1,7 @@
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from rest_framework import serializers as s
 from .models import Profile, Search
+from .locations import COUNTRIES
 from job_match_runner import role_title_pattern, avoidable_stacks
 
 
@@ -49,9 +50,21 @@ class Settings(s.ModelSerializer):
         return value
 
 
-class Rules(s.Serializer):
-    roles = tags(25)
+class Region(s.Serializer):
+    country = s.ChoiceField(choices=[*COUNTRIES, "*"])
     cities = tags(25)
+    areas = tags(25)
+
+
+class Rules(s.Serializer):
+    regions = Region(many=True, required=False, allow_empty=False, max_length=25)
+    remote_scope = s.ChoiceField(
+        choices=["off", "same", "country", "worldwide", "only_global"], required=False
+    )
+    max_posted_days = s.IntegerField(min_value=0, max_value=365, default=0)
+    min_evidence = s.IntegerField(min_value=1, max_value=20, default=1)
+    roles = tags(25)
+    cities = tags(100)
     must_have = tags()
     exclude_title_words = tags()
     avoid_stacks = tags()
@@ -64,9 +77,29 @@ class Rules(s.Serializer):
     mode = s.ChoiceField(choices=["", "remote", "hybrid", "on-site"], default="")
 
     def validate(self, attrs):
+        if "regions" in attrs:
+            regs = attrs["regions"]
+            codes = [row["country"] for row in regs]
+            if len(set(codes)) != len(codes) or (
+                "*" in codes
+                and (len(regs) != 1 or regs[0]["cities"] or regs[0].get("areas"))
+            ):
+                raise s.ValidationError("Choose distinct countries or all countries.")
+            if len([city for row in regs for city in row["cities"]]) > 100:
+                raise s.ValidationError("Choose at most 100 cities.")
+            attrs["cities"] = list(
+                dict.fromkeys(city for row in regs for city in row["cities"])
+            )
+            attrs["remote_india"] = False
+            if attrs.get("remote_scope") == "off" and attrs.get("mode") == "remote":
+                raise s.ValidationError("Choose a remote area for remote work.")
         if not any(role_title_pattern(r) for r in attrs.get("roles", [])):
             raise s.ValidationError("Enter a job title.")
-        if not attrs.get("cities") and not attrs.get("remote_india", True):
+        if (
+            not attrs.get("regions")
+            and not attrs.get("cities")
+            and not attrs.get("remote_india", True)
+        ):
             raise s.ValidationError("Choose a city or allow remote work.")
         if set(attrs.get("avoid_stacks", [])) - set(avoidable_stacks()):
             raise s.ValidationError("Unknown job family.")

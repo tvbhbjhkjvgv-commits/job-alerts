@@ -17,4 +17,4 @@ COPY --from=ui /app/assets/ ./assets/
 RUN ALERTS_DEV=1 python manage.py collectstatic --noinput
 USER alerts
 EXPOSE 8000
-CMD ["gunicorn","alerts.wsgi:application","--bind","0.0.0.0:8000","--workers","2","--timeout","60"]
+CMD ["gunicorn","alerts.wsgi:application","--bind","0.0.0.0:8000","--workers","2","--threads","4","--timeout","60"]
