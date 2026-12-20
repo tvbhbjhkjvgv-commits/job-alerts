@@ -1,0 +1,58 @@
+name: Multi-user platform
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  platform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: alerts
+          POSTGRES_DB: alerts
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U alerts -d alerts"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install the service
+        run: python -m pip install -r requirements-platform.txt
+      - name: Build the dashboard and test with SQLite and PostgreSQL
+        env:
+          PGHOST: localhost
+          PGUSER: alerts
+          PGDATABASE: alerts
+          PGPASSWORD: ci-only
+        run: bash tools/verify_platform.sh
+      - name: Verify the container build and Django configuration
+        run: |
+          docker build -t job-alerts:ci .
+          docker run --rm -e ALERTS_DEV=1 job-alerts:ci python manage.py check

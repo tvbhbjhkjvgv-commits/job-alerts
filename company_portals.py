@@ -674,7 +674,7 @@ def _read_greenhouse(site: Site, key: str, company: str, board: str) -> List[Dic
     data = site.json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs", {"content": "true"})
     jobs = []
     for item in data.get("jobs") or []:
-        place = _india_place((item.get("location") or {}).get("name"))
+        place = getattr(site, "board_place", _india_place)((item.get("location") or {}).get("name"))
         url = str(item.get("absolute_url") or "")
         if not place or not item.get("id") or not url.startswith("https://"):
             continue
@@ -696,7 +696,7 @@ def _read_lever(site: Site, key: str, company: str, board: str) -> List[Dict[str
     for item in data:
         groups = item.get("categories") or {}
         places = groups.get("allLocations") or [groups.get("location")]
-        place = _india_place(" / ".join(_one_line(p) for p in places if p), item.get("country"))
+        place = getattr(site, "board_place", _india_place)(" / ".join(_one_line(p) for p in places if p), item.get("country"))
         url = str(item.get("hostedUrl") or "")
         if not place or not item.get("id") or not url.startswith("https://"):
             continue
@@ -724,7 +724,7 @@ def _read_ashby(site: Site, key: str, company: str, board: str) -> List[Dict[str
             continue
         country = (((item.get("address") or {}).get("postalAddress")) or {}).get("addressCountry")
         places = [item.get("location"), *[other.get("location") for other in item.get("secondaryLocations") or [] if isinstance(other, dict)]]
-        india = [p for p in (_india_place(place, country if index == 0 else "") for index, place in enumerate(places) if place) if p]
+        india = [p for p in (getattr(site, "board_place", _india_place)(place, country if index == 0 else "") for index, place in enumerate(places) if place) if p]
         url = str(item.get("jobUrl") or "")
         if not india or not item.get("id") or not url.startswith("https://"):
             continue
@@ -760,14 +760,19 @@ def _smart_detail(board: str) -> Callable[[Site, Dict[str, Any]], None]:
 def _read_smartrecruiters(site: Site, key: str, company: str, board: str) -> List[Dict[str, Any]]:
     jobs = []
     for page in range(_SMART_PAGES):
-        data = site.json(f"{_SMART_API}{board}/postings", {"country": "in", "limit": _SMART_PAGE, "offset": page * _SMART_PAGE})
+        query = {"limit": _SMART_PAGE, "offset": page * _SMART_PAGE}
+        if not hasattr(site, "board_place"):
+            query["country"] = "in"
+        data = site.json(f"{_SMART_API}{board}/postings", query)
         items = data.get("content") or []
         for item in items:
             where = item.get("location") or {}
             if not item.get("id"):
                 continue
+            place = where.get("city") or where.get("region")
+            location = site.board_place(place, where.get("country")) if hasattr(site, "board_place") else _india_place(place, "in")
             record = _record(
-                key, company, item["id"], item.get("name"), _india_place(where.get("city") or where.get("region"), "in"),
+                key, company, item["id"], item.get("name"), location,
                 f"https://jobs.smartrecruiters.com/{board}/{item['id']}", posted=str(item.get("releasedDate") or "")[:10],
                 workplace="Remote" if where.get("remote") else ("Hybrid" if where.get("hybrid") else ""),
                 employment=_employment((item.get("typeOfEmployment") or {}).get("label")),

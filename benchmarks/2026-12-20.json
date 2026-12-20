@@ -1,0 +1,379 @@
+{
+  "base100": [
+    {
+      "stage": "database",
+      "version": 160002,
+      "distinct": false,
+      "candidates": 100,
+      "jobs": 60
+    },
+    {
+      "stage": "match",
+      "seconds": 4.243,
+      "matches": 500,
+      "alerts": 500,
+      "candidates_per_s": 23.6
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 93.8,
+      "p50_ms": 97.4,
+      "p95_ms": 169.5,
+      "seconds": 2.133
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 50,
+      "errors": 0,
+      "rps": 90.6,
+      "p50_ms": 464.8,
+      "p95_ms": 708.6,
+      "seconds": 2.207
+    },
+    {
+      "stage": "simulated_delivery",
+      "messages": 100,
+      "seconds": 2.521,
+      "duplicate_attempts": 0
+    }
+  ],
+  "base1000": [
+    {
+      "stage": "database",
+      "version": 160002,
+      "distinct": false,
+      "candidates": 1000,
+      "jobs": 60
+    },
+    {
+      "stage": "match",
+      "seconds": 37.371,
+      "matches": 5000,
+      "alerts": 5000,
+      "candidates_per_s": 26.8
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 83.8,
+      "p50_ms": 105.7,
+      "p95_ms": 222.8,
+      "seconds": 2.386
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 50,
+      "errors": 0,
+      "rps": 95.6,
+      "p50_ms": 409.0,
+      "p95_ms": 711.0,
+      "seconds": 2.093
+    },
+    {
+      "stage": "simulated_delivery",
+      "messages": 100,
+      "seconds": 2.288,
+      "duplicate_attempts": 0
+    }
+  ],
+  "post100": [
+    {
+      "stage": "database",
+      "version": 160002,
+      "distinct": false,
+      "candidates": 100,
+      "jobs": 60
+    },
+    {
+      "stage": "match",
+      "seconds": 0.465,
+      "matches": 500,
+      "alerts": 500,
+      "candidates_per_s": 214.9
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 150.2,
+      "p50_ms": 64.4,
+      "p95_ms": 94.3,
+      "seconds": 1.332
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 50,
+      "errors": 0,
+      "rps": 138.4,
+      "p50_ms": 298.2,
+      "p95_ms": 457.6,
+      "seconds": 1.445
+    },
+    {
+      "stage": "simulated_delivery",
+      "messages": 100,
+      "seconds": 2.553,
+      "duplicate_attempts": 0
+    }
+  ],
+  "post1000": [
+    {
+      "stage": "database",
+      "version": 160002,
+      "distinct": false,
+      "candidates": 1000,
+      "jobs": 60
+    },
+    {
+      "stage": "match",
+      "seconds": 1.191,
+      "matches": 5000,
+      "alerts": 5000,
+      "candidates_per_s": 839.5
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 149.3,
+      "p50_ms": 62.6,
+      "p95_ms": 100.9,
+      "seconds": 1.339
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 50,
+      "errors": 0,
+      "rps": 134.3,
+      "p50_ms": 284.3,
+      "p95_ms": 470.6,
+      "seconds": 1.489
+    },
+    {
+      "stage": "simulated_delivery",
+      "messages": 100,
+      "seconds": 2.219,
+      "duplicate_attempts": 0
+    }
+  ],
+  "unique1000": [
+    {
+      "stage": "signup_with_csrf",
+      "requests": 1000,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 142.8,
+      "p50_ms": 65.2,
+      "p95_ms": 110.4,
+      "seconds": 7.002
+    },
+    {
+      "stage": "confirm",
+      "requests": 1000,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 21.5,
+      "p50_ms": 415.2,
+      "p95_ms": 918.5,
+      "seconds": 46.587
+    },
+    {
+      "stage": "database",
+      "version": 160002,
+      "distinct": true,
+      "candidates": 1000,
+      "jobs": 60
+    },
+    {
+      "stage": "match",
+      "seconds": 20.208,
+      "matches": 5000,
+      "alerts": 5000,
+      "candidates_per_s": 49.5
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 151.7,
+      "p50_ms": 62.0,
+      "p95_ms": 98.5,
+      "seconds": 1.318
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 50,
+      "errors": 0,
+      "rps": 133.1,
+      "p50_ms": 282.4,
+      "p95_ms": 485.7,
+      "seconds": 1.503
+    },
+    {
+      "stage": "dashboard",
+      "requests": 200,
+      "concurrency": 100,
+      "errors": 0,
+      "rps": 129.3,
+      "p50_ms": 420.7,
+      "p95_ms": 802.4,
+      "seconds": 1.547
+    },
+    {
+      "stage": "simulated_delivery",
+      "messages": 100,
+      "seconds": 1.875,
+      "duplicate_attempts": 0
+    }
+  ],
+  "new10k": [
+    {
+      "stage": "signup_with_csrf",
+      "requests": 100,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 123.0,
+      "p50_ms": 57.6,
+      "p95_ms": 207.0,
+      "seconds": 0.813
+    },
+    {
+      "stage": "confirm",
+      "requests": 100,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 18.1,
+      "p50_ms": 425.3,
+      "p95_ms": 1155.4,
+      "seconds": 5.516
+    },
+    {
+      "stage": "database",
+      "version": 160002,
+      "distinct": false,
+      "candidates": 10000,
+      "jobs": 60
+    },
+    {
+      "stage": "match",
+      "seconds": 11.538,
+      "matches": 50000,
+      "alerts": 50000,
+      "candidates_per_s": 866.7
+    },
+    {
+      "stage": "dashboard",
+      "requests": 500,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 142.9,
+      "p50_ms": 66.1,
+      "p95_ms": 114.8,
+      "seconds": 3.499
+    },
+    {
+      "stage": "dashboard",
+      "requests": 500,
+      "concurrency": 50,
+      "errors": 0,
+      "rps": 140.7,
+      "p50_ms": 333.2,
+      "p95_ms": 577.7,
+      "seconds": 3.554
+    },
+    {
+      "stage": "dashboard",
+      "requests": 500,
+      "concurrency": 100,
+      "errors": 0,
+      "rps": 141.2,
+      "p50_ms": 675.7,
+      "p95_ms": 798.9,
+      "seconds": 3.54
+    },
+    {
+      "stage": "simulated_delivery",
+      "messages": 1000,
+      "seconds": 46.996,
+      "duplicate_attempts": 0
+    }
+  ],
+  "global10k": [
+    {
+      "stage": "database",
+      "version": 160002,
+      "distinct": true,
+      "international": true,
+      "candidates": 10000,
+      "jobs": 60
+    },
+    {
+      "stage": "match",
+      "seconds": 194.945,
+      "matches": 50000,
+      "alerts": 50000,
+      "candidates_per_s": 51.3
+    },
+    {
+      "stage": "dashboard",
+      "requests": 500,
+      "concurrency": 10,
+      "errors": 0,
+      "rps": 142.9,
+      "p50_ms": 62.8,
+      "p95_ms": 110.4,
+      "seconds": 3.499
+    },
+    {
+      "stage": "dashboard",
+      "requests": 500,
+      "concurrency": 50,
+      "errors": 0,
+      "rps": 142.0,
+      "p50_ms": 317.7,
+      "p95_ms": 599.2,
+      "seconds": 3.521
+    },
+    {
+      "stage": "dashboard",
+      "requests": 500,
+      "concurrency": 100,
+      "errors": 0,
+      "rps": 139.2,
+      "p50_ms": 664.0,
+      "p95_ms": 779.9,
+      "seconds": 3.592
+    },
+    {
+      "stage": "simulated_delivery",
+      "messages": 100,
+      "seconds": 1.819,
+      "duplicate_attempts": 0
+    }
+  ],
+  "throttled": [
+    {
+      "stage": "signup_with_csrf",
+      "requests": 1000,
+      "concurrency": 10,
+      "errors": 640,
+      "rps": 78.1,
+      "p50_ms": 56.4,
+      "p95_ms": 165.8,
+      "seconds": 4.611
+    }
+  ]
+}

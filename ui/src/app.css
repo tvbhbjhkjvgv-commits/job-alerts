@@ -1,0 +1,217 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  color: #142f32;
+  background: #f3f6f4;
+  font:
+    15px/1.5 system-ui,
+    sans-serif;
+}
+body,
+button {
+  font-family: system-ui, sans-serif;
+}
+.shell {
+  width: min(890px, 92%);
+  margin: auto;
+}
+header {
+  background: white;
+  border-bottom: 1px solid #dae3de;
+  padding: 18px 0;
+}
+main {
+  padding: 42px 0 90px;
+}
+.brand,
+.row,
+.line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.row,
+.line {
+  justify-content: space-between;
+}
+.brand {
+  font-size: 21px;
+  letter-spacing: -0.9px;
+}
+.logo {
+  display: grid;
+  place-items: center;
+  background: #126259;
+  border-radius: 12px;
+  height: 40px;
+  width: 40px;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.access {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: min(970px, 90%);
+  margin: auto;
+  gap: 9%;
+  align-items: center;
+  min-height: 92vh;
+}
+.intro h1 {
+  font-size: clamp(34px, 5vw, 58px);
+  line-height: 1.08;
+  letter-spacing: -2.6px;
+  margin: 32px 0 18px;
+}
+.intro p {
+  font-size: 18px;
+  line-height: 1.6;
+}
+.panel {
+  border: 1px solid #dee5e0;
+  background: white;
+  padding: clamp(18px, 4vw, 32px);
+  border-radius: 20px;
+  box-shadow: 0 4px 12px #162e2e05;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.line {
+  border-top: 1px solid #e9edeb;
+  margin-top: 14px;
+  padding-top: 14px;
+}
+h1,
+h2,
+h3 {
+  letter-spacing: -0.6px;
+  line-height: 1.2;
+  margin: 0;
+}
+h1 {
+  font-size: 36px;
+}
+h2 {
+  font-size: 22px;
+}
+p {
+  color: #526866;
+  margin: 10px 0 16px;
+}
+.stack > p,
+.row p {
+  margin: 0;
+}
+small {
+  color: #526866;
+  font-weight: 550;
+  display: block;
+  margin-bottom: 7px;
+  overflow-wrap: anywhere;
+}
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+}
+nav {
+  display: flex;
+  gap: 22px;
+  max-width: 100%;
+  overflow: auto;
+  border-bottom: 1px solid #cedbd4;
+}
+nav button {
+  border: 0;
+  background: none;
+  padding: 8px 0 13px;
+  font-size: 15px;
+  font-weight: 580;
+  color: #516963;
+  cursor: pointer;
+}
+nav .active {
+  border-bottom: 3px solid #126259;
+  color: #126259;
+}
+.score {
+  background: #ddf5df;
+  color: #135448;
+  border-radius: 20px;
+  padding: 6px 14px;
+}
+.notice {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.access .panel {
+  gap: 24px;
+}
+@media (max-width: 680px) {
+  .grid,
+  .access {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .access {
+    gap: 24px;
+    align-content: center;
+  }
+  .intro h1 {
+    margin-top: 22px;
+  }
+  .intro p {
+    font-size: 15px;
+  }
+  main {
+    padding-top: 25px;
+  }
+  .row,
+  .line {
+    gap: 6px;
+  }
+  nav {
+    gap: 16px;
+  }
+  nav button {
+    font-size: 14px;
+  }
+  .panel .MuiButton-root {
+    min-width: 0;
+    font-size: 13px;
+  }
+}
+.areas {
+  border: 1px solid #d9e6e1;
+  border-radius: 14px;
+  padding: 18px;
+  background: #f7faf8;
+}
+.areas .grid,
+.region,
+.region > div,
+.grid > div,
+.MuiAutocomplete-root {
+  min-width: 0;
+}
+.areas h3 {
+  margin: 0;
+}
+.region .grid {
+  align-items: flex-start;
+}
+small a {
+  color: #126259;
+}
+.MuiAutocomplete-root .MuiOutlinedInput-root {
+  background: white;
+}
+nav {
+  overflow-x: auto;
+}

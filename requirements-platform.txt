@@ -1,0 +1,10 @@
+-r requirements.txt
+Django>=5.2.8,<5.3
+djangorestframework>=3.16,<4
+celery[redis]>=5.5,<6
+psycopg[binary]>=3.2,<4
+gunicorn>=26.2,<27
+whitenoise>=6.9,<7
+django-otp>=1.6,<2
+standardwebhooks>=1.4,<2
+geonamescache==3.0.2
